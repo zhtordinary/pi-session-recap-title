@@ -1,0 +1,665 @@
+/**
+ * Behavioral test for session-recap-title stale-ctx fix.
+ * Runs the real factory with mocked AI calls + a fake ctx that can go "stale"
+ * (sessionManager throws the same error pi throws after reload).
+ * Run: bun test /tmp/recap-test/recap.test.ts
+ */
+import { mock, test, expect } from "bun:test";
+import fs from "node:fs";
+
+// captureAnchor needs a real session file for snapshotSessionFile (statSync).
+fs.mkdirSync("/tmp/recap-test", { recursive: true });
+fs.writeFileSync("/tmp/recap-test/fake-session.json", "");
+
+const STALE_ERR = new Error(
+	"This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx.",
+);
+
+// --- mocked @earendil-works/pi-ai/compat ------------------------------
+let completeSimpleImpl: () => Promise<unknown>;
+let lastPrompt = "";
+let lastRecapPrompt = "";
+let lastRecapOptions: { cacheRetention?: string; sessionId?: string } = {};
+mock.module("@earendil-works/pi-ai/compat", () => ({
+	completeSimple: (_model: unknown, opts: { messages?: Array<{ content?: Array<{ text?: string }> }> }, options?: { cacheRetention?: string; sessionId?: string }) => {
+		const prompt = opts?.messages?.[0]?.content?.[0]?.text ?? "";
+		if (prompt.includes("<conversation-delta>")) {
+			lastRecapPrompt = prompt;
+			lastRecapOptions = options ?? {};
+		} else {
+			lastPrompt = prompt;
+		}
+		return completeSimpleImpl();
+	},
+	getModel: () => undefined,
+}));
+
+const { default: factory, parseRecapResult } = await import("../index.ts");
+
+// --- fake building blocks ---------------------------------------------
+const SESSION_FILE = "/tmp/recap-test/fake-session.json";
+const TEST_MODEL = { provider: "anthropic", id: "claude-sonnet-4-6", reasoning: true, contextWindow: 128000, maxTokens: 8192 };
+
+let entries = [
+	{
+		id: "e1",
+		type: "message",
+		timestamp: new Date().toISOString(),
+		message: { role: "user", content: "请帮我修复一个扩展的 stale ctx bug" },
+	},
+	{
+		id: "e2",
+		type: "message",
+		timestamp: new Date().toISOString(),
+		message: {
+			role: "assistant",
+			content: [
+				{
+					type: "text",
+					text:
+						"OK, I will analyze the timer cleanup logic of this extension first, then find every place that still touches the captured context after an async boundary, and finally add a safe guard check at each spot while making sure the changes do not break any of the existing features.",
+				},
+			],
+		},
+	},
+];
+
+function makeCtx(stale: { get: () => boolean }) {
+	const sessionManager = {
+		getSessionId: () => {
+			if (stale.get()) throw STALE_ERR;
+			return "session-1";
+		},
+		getSessionFile: () => {
+			if (stale.get()) throw STALE_ERR;
+			return SESSION_FILE;
+		},
+		getBranch: () => {
+			if (stale.get()) throw STALE_ERR;
+			return entries;
+		},
+	};
+	return {
+		hasUI: true,
+		mode: "rpc",
+		model: TEST_MODEL,
+		sessionManager,
+		modelRegistry: {
+			find: (provider: string, id: string) => provider === TEST_MODEL.provider && id === TEST_MODEL.id ? TEST_MODEL : undefined,
+			getApiKeyAndHeaders: async () => {
+				if (stale.get()) throw STALE_ERR;
+				return { ok: true, apiKey: "k", headers: {}, env: {} };
+			},
+		},
+		ui: {
+			notify: (m: string) => notifications.push(m),
+			setWidget: () => {},
+			setStatus: () => {},
+			editor: (title: string, prefill: string, options?: { signal?: AbortSignal }) => editorImpl(title, prefill, options),
+		},
+	};
+}
+
+const GOOD_RECAP = JSON.stringify({
+	context: "修复扩展 bug",
+	currentTask: { title: "修复 stale ctx", status: "active", summary: "加守卫", next: "验证" },
+	tasks: [{ title: "修复 stale ctx", status: "active", summary: "加守卫" }],
+	next: "跑测试验证",
+	title: "修复会话回顾扩展 stale ctx 问题",
+});
+
+const GOOD_TITLE = "修复会话回顾扩展 stale ctx 问题";
+
+function createPi() {
+	const handlers: Record<string, (event: unknown, ctx: unknown) => Promise<void>> = {};
+	const commands: Record<string, (args: string, ctx: unknown) => Promise<void>> = {};
+	const appended: Array<{ customType: string; data: unknown }> = [];
+	return {
+		registerFlag: () => {},
+		getFlag: () => "",
+		on: (name: string, h: (event: unknown, ctx: unknown) => Promise<void>) => {
+			handlers[name] = h;
+		},
+		appendEntry: (customType: string, data: unknown) => appended.push({ customType, data }),
+		registerCommand: (name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> }) => {
+			commands[name] = def.handler;
+		},
+		setSessionName: (n: string) => (sessionName = n),
+		getSessionName: () => sessionName,
+		handlers,
+		commands,
+		appended,
+	};
+}
+
+let notifications: string[] = [];
+let sessionName: string | undefined;
+let editorResult: string | undefined;
+let editorImpl: (title: string, prefill: string, options?: { signal?: AbortSignal }) => Promise<string | undefined> = async (_title, prefill) => editorResult ?? prefill;
+const errorLogs: string[] = [];
+
+function boot(stale: { get: () => boolean }) {
+	notifications = [];
+	sessionName = undefined;
+	editorResult = undefined;
+	lastRecapPrompt = "";
+	lastRecapOptions = {};
+	editorImpl = async (_title, prefill) => editorResult ?? prefill;
+	const pi = createPi();
+	const ctx = makeCtx(stale);
+	factory(pi);
+	// simulate session_start (startup) so runtimeActive is set
+	pi.handlers["session_start"]({ reason: "startup" }, ctx);
+	return { pi, ctx };
+}
+
+// --- tests -------------------------------------------------------------
+
+test("正常 /recap 生成回顾与标题（功能未破坏）", async () => {
+	completeSimpleImpl = async () => ({
+		content: [{ type: "text", text: GOOD_RECAP }],
+		stopReason: "end",
+		usage: { input_tokens: 10, output_tokens: 20 },
+	});
+	const stale = { get: () => false };
+	const { pi } = boot(stale);
+	await pi.commands["recap"]("", makeCtx(stale));
+	expect(sessionName).toBe(GOOD_TITLE); // AI title applied
+	expect(lastRecapPrompt).toContain("Describe the user's concrete goal or the outcome, not the act of chatting.");
+	expect(lastRecapPrompt).toContain("8-24");
+	expect(lastRecapPrompt).toContain("title 是全部任务流转的总标题");
+	expect(lastRecapPrompt).toContain("title 只写一个简洁、具体、可读的标题");	expect(lastRecapPrompt).toContain("用户提问可能包含错别字，如发现请直接纠正");
+	expect(lastRecapOptions.cacheRetention).toBe("short");
+	expect(lastRecapOptions.sessionId).toMatch(/^recap-[0-9a-f]{58}$/);
+	const recapEntry = pi.appended.find((e) => e.customType === "session-recap-title:result");
+	expect(recapEntry).toBeDefined();
+	expect((recapEntry?.data as { recap?: string }).recap).toBe("○ 修复会话回顾扩展 stale ctx 问题\n└─ 1.修复 stale ctx ◐");
+	expect((recapEntry?.data as { recap?: string }).recap).not.toContain("大背景");
+	expect((recapEntry?.data as { recap?: string }).recap).not.toContain("下一步");
+	expect(notifications.some((n) => n.includes("回顾已生成"))).toBe(true);
+});
+
+test("long CJK titles are capped at 24 title units", () => {
+	const longTitle = "项目功能回顾：检查新建会话归属与拖放范围并验证跨设备同步状态";
+	const result = parseRecapResult(JSON.stringify({
+		title: longTitle,
+		tasks: [{ title: "检查功能", status: "active" }],
+	}));
+	expect(result?.title).toBe(Array.from(longTitle).slice(0, 24).join(""));
+});
+
+test("mixed CJK titles count Latin words as one length unit", () => {
+	const result = parseRecapResult(JSON.stringify({
+		title: "Pi-Web Reader：检查会话归属与拖放范围并验证跨设备同步 status safely across devices",
+		tasks: [{ title: "检查功能", status: "active" }],
+	}));
+	expect(result?.title).toBe("Pi-Web Reader：检查会话归属与拖放范围并验证跨设备同步 status safely");
+});
+
+test("space-separated titles are capped at 12 words", () => {
+	const result = parseRecapResult(JSON.stringify({
+		title: "Reader project: fix recap title length handling across all sessions and devices safely",
+		tasks: [{ title: "检查功能", status: "active" }],
+	}));
+	expect(result?.title).toBe("Reader project fix recap title length handling across all sessions and devices");
+});
+
+test("Recap task glyphs align with rpiv-todo", () => {
+	const result = parseRecapResult(JSON.stringify({
+		title: "项目：统一状态符号",
+		tasks: [
+			{ title: "等待处理", status: "paused" },
+			{ title: "执行中", status: "active" },
+			{ title: "已完成", status: "completed" },
+			{ title: "受阻", status: "blocked" },
+		],
+	}));
+	expect(result?.recap).toBe("○ 项目：统一状态符号\n├─ 1.等待处理 ○\n├─ 2.执行中 ◐\n├─ 3.已完成 ✓\n└─ 4.受阻 ✗");
+
+	const reparsed = parseRecapResult(JSON.stringify({ recap: result?.recap }));
+	expect(reparsed?.tasks?.map(({ status }) => status)).toEqual(["paused", "active", "completed", "blocked"]);
+});
+
+test("next recap receives previous task flow and only new conversation delta", async () => {
+	entries = [
+		{ id: "u1", type: "message", timestamp: new Date().toISOString(), message: { role: "user", content: "初始任务" } },
+		{ id: "a1", type: "message", timestamp: new Date().toISOString(), message: { role: "assistant", content: "已完成初始任务，继续保留任务流转。" } },
+		{
+			id: "r1",
+			type: "custom",
+			customType: "session-recap-title:result",
+			data: {
+				recap: "○ 项目功能：初始任务\n• 任务流转：\n└─ 1.初始任务",
+				title: "项目功能：初始任务",
+				tasks: [{ id: "task-1", title: "初始任务", status: "active" }],
+				revision: 1,
+				coverageEndEntryId: "a1",
+			},
+		},
+		{ id: "u2", type: "message", timestamp: new Date().toISOString(), message: { role: "user", content: "新增任务证据" } },
+		{ id: "a2", type: "message", timestamp: new Date().toISOString(), message: { role: "assistant", content: "已处理新增任务证据，并准备继续验证当前实现，随后检查数据是否正确保存并确认后续任务流转没有遗漏。" } },
+	];
+	completeSimpleImpl = async () => ({
+		content: [{ type: "text", text: JSON.stringify({ title: "项目功能：初始任务", tasks: [
+			{ title: "新增任务", status: "active" },
+		] }) }],
+		stopReason: "end",
+		usage: { input_tokens: 10, output_tokens: 20 },
+	});
+	const stale = { get: () => false };
+	const { pi } = boot(stale);
+	await pi.commands["recap"]("", makeCtx(stale));
+	expect(lastRecapPrompt).toContain("<previous-recap>");
+	expect(lastRecapPrompt).toContain("初始任务");
+	expect(lastRecapPrompt).toContain("<conversation-delta>");
+	expect(lastRecapPrompt).toContain("新增任务证据");
+	const recapEntry = pi.appended.find((entry) => entry.customType === "session-recap-title:result");
+	expect((recapEntry?.data as { revision?: number }).revision).toBe(2);
+	expect((recapEntry?.data as { recap?: string }).recap).toContain("├─ 1.初始任务");
+	expect((recapEntry?.data as { recap?: string }).recap).toContain("└─ 2.新增任务");
+	expect((recapEntry?.data as { coverageEndEntryId?: string }).coverageEndEntryId).toBe("a2");
+});
+
+test("/retitle command is no longer registered", async () => {
+	entries = [];
+	const stale = { get: () => false };
+	const { pi } = boot(stale);
+	expect(pi.commands["retitle"]).toBeUndefined();
+	await pi.handlers["session_shutdown"]({}, makeCtx(stale));
+});
+
+test("/recap-view appends a revision without moving coverage", async () => {
+	const covered = { id: "e2", type: "message", timestamp: new Date().toISOString(), message: { role: "assistant", content: "已完成第一阶段" } };
+	entries = [
+		{ id: "e1", type: "message", timestamp: new Date().toISOString(), message: { role: "user", content: "第一阶段" } },
+		covered,
+		{
+			id: "r1",
+			type: "custom",
+			customType: "session-recap-title:result",
+			data: {
+				recap: "○ Reader 项目：全局 Recap",
+				title: "Reader 项目：全局 Recap",
+				revision: 1,
+				coverageEndEntryId: "e2",
+				stateKey: "state-1",
+			},
+		},
+	];
+	const stale = { get: () => false };
+	const { pi } = boot(stale);
+	editorResult = "○ Reader 项目：编辑任务流转\n• 任务流转：\n└─ 1.补充编辑节点";
+	expect(pi.commands["recap-edit"]).toBeUndefined();
+	await pi.commands["recap-view"]("", makeCtx(stale));
+	const resultEntries = pi.appended.filter((entry) => entry.customType === "session-recap-title:result");
+	expect(resultEntries).toHaveLength(1);
+	const data = resultEntries[0].data as { revision?: number; coverageEndEntryId?: string; recap?: string };
+	expect(data.revision).toBe(2);
+	expect(data.coverageEndEntryId).toBe("e2");
+	expect(data.recap).toContain("补充编辑节点");
+});
+
+test("/recap-view honors explicit task deletion", async () => {
+	entries = [
+		{ id: "e1", type: "message", message: { role: "user", content: "第一阶段" } },
+		{ id: "e2", type: "message", message: { role: "assistant", content: "已完成第一阶段并确认结果正常。" } },
+		{
+			id: "r1",
+			type: "custom",
+			customType: "session-recap-title:result",
+			data: {
+				recap: "○ Reader 项目：全局 Recap\n• 任务流转：\n├─ 1.旧任务 ◐\n└─ 2.过时任务 ◐",
+				title: "Reader 项目：全局 Recap",
+				tasks: [
+					{ id: "task-1", title: "旧任务", status: "active" },
+					{ id: "task-2", title: "过时任务", status: "active" },
+				],
+				revision: 1,
+				coverageEndEntryId: "e2",
+				stateKey: "state-1",
+			},
+		},
+	];
+	const stale = { get: () => false };
+	const { pi } = boot(stale);
+	editorResult = "○ Reader 项目：编辑任务流转\n• 任务流转：\n└─ 1.保留任务 ◐";
+	await pi.commands["recap-view"]("", makeCtx(stale));
+	const resultEntries = pi.appended.filter((entry) => entry.customType === "session-recap-title:result");
+	expect(resultEntries).toHaveLength(1);
+	const data = resultEntries[0].data as { tasks?: Array<{ title?: string }> };
+	expect(data.tasks?.map((task) => task.title)).toEqual(["保留任务"]);
+});
+
+test("invalid recap editor result reports that it was not saved", async () => {
+	entries = [
+		{ id: "e1", type: "message", message: { role: "user", content: "第一阶段" } },
+		{ id: "e2", type: "message", message: { role: "assistant", content: "已完成第一阶段并确认结果正常。" } },
+		{ id: "r1", type: "custom", customType: "session-recap-title:result", data: { recap: "○ 项目：第一阶段\\n• 任务流转：\\n└─ 1.任务 ◐", title: "项目：第一阶段", tasks: [{ id: "task-1", title: "任务", status: "active" }], coverageEndEntryId: "e2" } },
+	];
+	const stale = { get: () => false };
+	const { pi } = boot(stale);
+	editorResult = "not a recap";
+	await pi.commands["recap-view"]("", makeCtx(stale));
+	expect(pi.appended.some((entry) => entry.customType === "session-recap-title:result")).toBe(false);
+	expect(notifications.some((message) => message.includes("格式无效，未保存"))).toBe(true);
+});
+
+test("stale recap editor result is not appended after new input", async () => {
+	entries = [
+		{ id: "e1", type: "message", message: { role: "user", content: "第一阶段" } },
+		{ id: "e2", type: "message", message: { role: "assistant", content: "已完成第一阶段并确认结果正常。" } },
+		{
+			id: "r1",
+			type: "custom",
+			customType: "session-recap-title:result",
+			data: {
+				recap: "○ Reader 项目：全局 Recap\n• 任务流转：\n└─ 1.旧任务 ◐",
+				title: "Reader 项目：全局 Recap",
+				tasks: [{ id: "task-1", title: "旧任务", status: "active" }],
+				revision: 1,
+				coverageEndEntryId: "e2",
+			},
+		},
+	];
+	const stale = { get: () => false };
+	const { pi, ctx } = boot(stale);
+	const editorOpened = new Promise<void>((resolve) => {
+		editorImpl = async (_title, _prefill, options) => {
+			resolve();
+			return await new Promise<string | undefined>((finish) => {
+				options?.signal?.addEventListener("abort", () => finish(undefined), { once: true });
+			});
+		};
+	});
+	const editing = pi.commands["recap-view"]("", ctx);
+	await editorOpened;
+	entries.push({ id: "u2", type: "message", message: { role: "user", content: "新问题" } });
+	await pi.handlers["input"]({}, ctx);
+	await editing;
+	expect(pi.appended.some((entry) => entry.customType === "session-recap-title:result")).toBe(false);
+});
+
+test("0 有效问题（纯“继续”）的 recap 仍生成累计总标题", async () => {
+	entries = [
+		{
+			id: "u1",
+			type: "message",
+			timestamp: new Date().toISOString(),
+			message: { role: "user", content: [{ type: "text", text: "继续" }] },
+		},
+		{
+			id: "a1",
+			type: "message",
+			timestamp: new Date().toISOString(),
+			// Meaningful activity (>=30 chars) so captureAnchor succeeds — the
+			// gate under test is the effective-question count, not activity.
+			message: { role: "assistant", content: "好的，我继续处理这个任务，先检查相关代码文件，然后定位问题并修复，最后运行测试验证结果是否正确。" },
+		},
+	];
+	// The model returns a title from the complete task flow even when no new
+	// effective question was added; this is a manual /recap request.
+	completeSimpleImpl = async () => ({
+		content: [{ type: "text", text: GOOD_RECAP }],
+		stopReason: "end",
+		usage: { input_tokens: 10, output_tokens: 20 },
+	});
+	const stale = { get: () => false };
+	const { pi } = boot(stale);
+	await pi.commands["recap"]("", makeCtx(stale));
+	// Recap title is generated from the complete task flow and applied to the
+	// session name when no manual name exists.
+	expect(sessionName).toBe(GOOD_TITLE);
+	expect(notifications.some((n) => n.includes(`回顾已生成：${GOOD_TITLE}`))).toBe(true);
+	const recapEntry = pi.appended.find((e) => e.customType === "session-recap-title:result");
+	expect(recapEntry).toBeDefined();
+	expect(((recapEntry as { data: { title?: string } }).data?.title ?? "")).toBe(GOOD_TITLE);
+});
+
+test("生成期间 ctx 变 stale：/recap 静默返回，不抛异常、不记失败、不重试", async () => {
+	const flag = { v: false };
+	const stale = { get: () => flag.v };
+	completeSimpleImpl = async () => {
+		flag.v = true; // session replaced while the model call is in flight
+		throw STALE_ERR;
+	};
+	errorLogs.length = 0;
+	const origError = console.error;
+	console.error = (...a) => errorLogs.push(a.join(" "));
+	const { pi } = boot(stale);
+	// drop the factory's own "loaded" log captured by the patch
+	errorLogs.length = 0;
+	await expect(pi.commands["recap"]("", makeCtx(stale))).resolves.toBeUndefined();
+	console.error = origError;
+	// no failure/attempt entry, no error log, no re-scheduled retry
+	expect(pi.appended.filter((e) => e.customType === "session-recap-title:attempt")).toHaveLength(0);
+	expect(errorLogs).toHaveLength(0);
+});
+
+test("手动模型失败不消耗自动重试预算但仍提示", async () => {
+	const stale = { get: () => false };
+	completeSimpleImpl = async () => {
+		throw new Error("Endpoint is unavailable.");
+	};
+	errorLogs.length = 0;
+	const origError = console.error;
+	console.error = (...a) => errorLogs.push(a.join(" "));
+	const { pi } = boot(stale);
+	await pi.commands["recap"]("", makeCtx(stale));
+	console.error = origError;
+	expect(errorLogs.some((l) => l.includes("failed: Endpoint is unavailable"))).toBe(true);
+	expect(pi.appended.some((e) => e.customType === "session-recap-title:attempt")).toBe(false);
+});
+
+test("手动 /recap 无可回顾内容时提示准确文案", async () => {
+	entries = [];
+	completeSimpleImpl = async () => ({
+		content: [{ type: "text", text: GOOD_RECAP }],
+		stopReason: "end",
+		usage: { input_tokens: 10, output_tokens: 20 },
+	});
+	const stale = { get: () => false };
+	const { pi } = boot(stale);
+	await pi.commands["recap"]("", makeCtx(stale));
+	expect(notifications.some((n) => n.includes("还没有可回顾的内容"))).toBe(true);
+	expect(notifications.some((n) => n.includes("内容已变化"))).toBe(false);
+});
+
+test("手动 /recap 失败：不承诺也不调度自动重试", async () => {
+	entries = [
+		{
+			id: "u1",
+			type: "message",
+			timestamp: new Date().toISOString(),
+			message: { role: "user", content: [{ type: "text", text: "修复右键菜单" }] },
+		},
+		{
+			id: "a1",
+			type: "message",
+			timestamp: new Date().toISOString(),
+			message: { role: "assistant", content: "好的，我先查看相关代码并定位问题，然后修改并验证结果，确保一切正常后再提交。" },
+		},
+	];
+	completeSimpleImpl = async () => {
+		throw new Error("Endpoint is unavailable.");
+	};
+	const stale = { get: () => false };
+	const { pi } = boot(stale);
+	await pi.commands["recap"]("", makeCtx(stale));
+	expect(notifications.some((n) => n.includes("回顾生成失败"))).toBe(true);
+	expect(notifications.some((n) => n.includes("自动重试"))).toBe(false);
+});
+
+test("首次标题请求期间 ctx 变 stale：下一个 settled 回合重试", async () => {
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "修复右键菜单" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "已完成首轮修复，并确认结果正常。" } },
+	];
+	const flag = { v: false };
+	const stale = { get: () => flag.v };
+	completeSimpleImpl = async () => {
+		flag.v = true; // ctx 在标题调用期间变 stale
+		return { content: [{ type: "text", text: GOOD_TITLE }], stopReason: "end", usage: { input_tokens: 5, output_tokens: 8 } };
+	};
+	const { pi } = boot(stale);
+	// 首轮回答已完成，但标题调用返回时 ctx 已死，静默放弃且不计失败。
+	await pi.handlers["agent_settled"]({ type: "agent_settled" }, makeCtx(stale));
+	await new Promise((r) => setTimeout(r, 100));
+	expect(sessionName).toBeUndefined();
+	// 恢复后下一个 settled 回合必须复用首轮问答重试。
+	const live = { get: () => false };
+	await pi.handlers["agent_settled"]({ type: "agent_settled" }, makeCtx(live));
+	await new Promise((r) => setTimeout(r, 100));
+	expect(sessionName).toBe(GOOD_TITLE);
+	expect(lastPrompt).toContain("修复右键菜单");
+	expect(lastPrompt).toContain("已完成首轮修复");
+});
+
+
+test("多个有效问题仍能生成自动 recap", async () => {
+	entries = [
+		{
+			id: "u1",
+			type: "message",
+			timestamp: new Date().toISOString(),
+			message: { role: "user", content: "请分析第一个具体任务并给出可执行方案" },
+		},
+		{
+			id: "a1",
+			type: "message",
+			timestamp: new Date().toISOString(),
+			message: { role: "assistant", content: "我已经完成第一个任务的分析，并整理了足够的执行证据和后续处理信息。" },
+		},
+		{
+			id: "u2",
+			type: "message",
+			timestamp: new Date().toISOString(),
+			message: { role: "user", content: "请继续分析第二个具体任务的影响范围" },
+		},
+		{
+			id: "a2",
+			type: "message",
+			timestamp: new Date().toISOString(),
+			message: { role: "assistant", content: "第二个任务已经完成影响范围分析，并确认了需要保留的兼容边界和验证步骤。" },
+		},
+		{
+			id: "u3",
+			type: "message",
+			timestamp: new Date().toISOString(),
+			message: { role: "user", content: "请验证第三个具体任务并汇总结果" },
+		},
+		{
+			id: "a3",
+			type: "message",
+			timestamp: new Date().toISOString(),
+			message: { role: "assistant", content: "第三个任务已经完成验证，结果清晰且可以进入最终回顾和汇总阶段。" },
+		},
+	];
+	completeSimpleImpl = async () => ({
+		content: [{ type: "text", text: GOOD_RECAP }],
+		stopReason: "end",
+		usage: { input_tokens: 10, output_tokens: 20 },
+	});
+	const stale = { get: () => false };
+	const { pi } = boot(stale);
+	pi.appended.length = 0;
+	await pi.handlers["agent_settled"]({ type: "agent_settled" }, makeCtx(stale));
+	await new Promise((r) => setTimeout(r, 300));
+	expect(pi.appended.some((e) => e.customType === "session-recap-title:result")).toBe(true);
+	expect(notifications.some((n) => n.includes("回顾已生成"))).toBe(true);
+	await pi.handlers["session_shutdown"]({}, makeCtx(stale));
+});
+
+
+test("一个有效问题即使最终回答很短也触发自动 recap", async () => {
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "短问题一" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "好" } },
+	];
+	completeSimpleImpl = async () => ({
+		content: [{ type: "text", text: GOOD_RECAP }],
+		stopReason: "end",
+	});
+	const stale = { get: () => false };
+	const { pi } = boot(stale);
+	pi.appended.length = 0;
+	await pi.handlers["agent_settled"]({ type: "agent_settled" }, makeCtx(stale));
+	await new Promise((r) => setTimeout(r, 300));
+	expect(pi.appended.some((e) => e.customType === "session-recap-title:result")).toBe(true);
+	await pi.handlers["session_shutdown"]({}, makeCtx(stale));
+});
+
+test("一个有效问题立即创建自动 recap anchor", async () => {
+	entries = [
+		{
+			id: "u1",
+			type: "message",
+			timestamp: new Date().toISOString(),
+			message: { role: "user", content: "请解释一下这个具体任务的当前状态" },
+		},
+		{
+			id: "a1",
+			type: "message",
+			timestamp: new Date().toISOString(),
+			message: { role: "assistant", content: "当前任务已经完成初步检查，并整理了后续需要继续验证的具体内容。" },
+		},
+	];
+	completeSimpleImpl = async () => ({
+		content: [{ type: "text", text: GOOD_RECAP }],
+		stopReason: "end",
+		usage: { input_tokens: 10, output_tokens: 20 },
+	});
+	const stale = { get: () => false };
+	const { pi } = boot(stale);
+	pi.appended.length = 0;
+	await pi.handlers["agent_settled"]({ type: "agent_settled" }, makeCtx(stale));
+	await new Promise((r) => setTimeout(r, 100));
+	expect(pi.appended.some((e) => e.customType === "session-recap-title:result")).toBe(true);
+	expect(pi.appended.some((e) => e.customType === "session-recap-title:anchor")).toBe(true);
+	await pi.handlers["session_shutdown"]({}, makeCtx(stale));
+});
+
+test("有效问题触发时不因首个标题请求占用锁而丢失", async () => {
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "首个问题" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "首轮回答已经完成，并有足够的具体结果可供标题使用。" } },
+	];
+	let calls = 0;
+	let releaseTitle!: (value: unknown) => void;
+	completeSimpleImpl = async () => {
+		calls++;
+		if (calls === 1) {
+			return await new Promise((resolve) => {
+				releaseTitle = resolve;
+			});
+		}
+		return {
+			content: [{ type: "text", text: GOOD_RECAP }],
+			stopReason: "end",
+			usage: { input_tokens: 10, output_tokens: 20 },
+		};
+	};
+	const stale = { get: () => false };
+	const { pi } = boot(stale);
+	await pi.handlers["agent_settled"]({ type: "agent_settled" }, makeCtx(stale));
+	await new Promise((r) => setTimeout(r, 0));
+	expect(calls).toBe(1);
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "第一个有效问题" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "第一个问题已经完成分析，并有足够的具体结果可以继续处理。" } },
+		{ id: "u2", type: "message", message: { role: "user", content: "第二个有效问题" } },
+		{ id: "a2", type: "message", message: { role: "assistant", content: "第二个问题已经完成分析，并确认了相关影响范围和处理边界。" } },
+		{ id: "u3", type: "message", message: { role: "user", content: "第三个有效问题" } },
+		{ id: "a3", type: "message", message: { role: "assistant", content: "第三个问题已经完成验证，结果清晰且可以进入最终回顾和汇总阶段。" } },
+	];
+	await pi.handlers["agent_settled"]({ type: "agent_settled" }, makeCtx(stale));
+	expect(pi.appended.some((e) => e.customType === "session-recap-title:anchor")).toBe(true);
+	expect(pi.appended.some((e) => e.customType === "session-recap-title:result")).toBe(false);
+	releaseTitle({
+		content: [{ type: "text", text: GOOD_TITLE }],
+		stopReason: "end",
+		usage: { input_tokens: 10, output_tokens: 20 },
+	});
+	await new Promise((r) => setTimeout(r, 300));
+	expect(pi.appended.some((e) => e.customType === "session-recap-title:result")).toBe(true);
+	await pi.handlers["session_shutdown"]({}, makeCtx(stale));
+});

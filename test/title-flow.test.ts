@@ -1,0 +1,681 @@
+/**
+ * Title-flow test: the first title must fire from `agent_settled`, after the
+ * first AI answer is complete. Its source contains the first user prompt and
+ * final visible answer only; tool calls/results and thinking are excluded.
+ *
+ * Also covers direct concise title output and title-length limits.
+ *
+ * Run: bun test test/title-flow.test.ts
+ */
+import { mock, test, expect, afterEach } from "bun:test";
+import fs from "node:fs";
+
+fs.mkdirSync("/tmp/recap-test", { recursive: true });
+fs.writeFileSync("/tmp/recap-test/title-flow-session.json", "");
+fs.writeFileSync("/tmp/recap-test/title-flow-session-2.json", "");
+
+const GOOD_TITLE = "侬好测试标题生成";
+const GOOD_RECAP = JSON.stringify({ title: GOOD_TITLE, tasks: [{ title: "测试任务", status: "active" }] });
+
+type CallKind = "title" | "recap";
+let completeSimpleImpl: (signal?: AbortSignal, kind?: CallKind) => Promise<unknown>;
+let lastPrompt = "";
+let lastRecapPrompt = "";
+let titleCalls = 0;
+let recapCalls = 0;
+let currentSessionName: string | undefined;
+let lastOptions: { reasoning?: string; maxTokens?: number } = {};
+let lastRecapOptions: { cacheRetention?: string; sessionId?: string; reasoning?: string } = {};
+let recapSimpleImpl: () => Promise<unknown> = async () => ({
+	content: [{ type: "text", text: GOOD_RECAP }],
+	stopReason: "end",
+});
+
+mock.module("@earendil-works/pi-ai/compat", () => ({
+	completeSimple: (_model: unknown, opts: { messages?: Array<{ content?: Array<{ text?: string }> }> }, options?: { reasoning?: string; maxTokens?: number; cacheRetention?: string; sessionId?: string; signal?: AbortSignal }) => {
+		const prompt = opts?.messages?.[0]?.content?.[0]?.text ?? "";
+		const kind: CallKind = prompt.includes("<conversation-delta>") ? "recap" : "title";
+		if (kind === "title") {
+			titleCalls++;
+			lastPrompt = prompt;
+			lastOptions = options ?? {};
+		} else {
+			recapCalls++;
+			lastRecapPrompt = prompt;
+			lastRecapOptions = options ?? {};
+		}
+		return kind === "recap" ? recapSimpleImpl() : completeSimpleImpl(options?.signal, kind);
+	},
+	getModel: () => undefined,
+}));
+
+const { default: factory } = await import("../index.ts");
+
+const SESSION_FILE = "/tmp/recap-test/title-flow-session.json";
+const SECOND_SESSION_FILE = "/tmp/recap-test/title-flow-session-2.json";
+
+let currentSessionId = "session-1";
+let currentSessionFile = SESSION_FILE;
+let authImpl: () => Promise<unknown> = async () => ({ ok: true, apiKey: "k", headers: {}, env: {} });
+
+afterEach(() => {
+	currentSessionId = "session-1";
+	currentSessionFile = SESSION_FILE;
+	currentSessionName = undefined;
+	appendedData.length = 0;
+	recapCalls = 0;
+	lastRecapOptions = {};
+	lastRecapPrompt = "";
+	recapSimpleImpl = async () => ({
+		content: [{ type: "text", text: GOOD_RECAP }],
+		stopReason: "end",
+	});
+	authImpl = async () => ({ ok: true, apiKey: "k", headers: {}, env: {} });
+});
+
+let entries: Array<{
+	id?: string;
+	type: string;
+	customType?: string;
+	data?: unknown;
+	message?: { role: string; content: unknown };
+}> = [];
+
+const sessionNames: string[] = [];
+const notifications: string[] = [];
+const TEST_MODEL = { provider: "opencode-go", id: "deepseek-v4-flash", reasoning: true, contextWindow: 128000, maxTokens: 8192 };
+const appendedEntries: string[] = [];
+const appendedData: Array<{ customType: string; data?: unknown }> = [];
+
+function boot() {
+	const handlers: Record<string, (event: unknown, ctx: unknown) => Promise<void> | void> = {};
+	const commands: Record<string, (args: string, ctx: unknown) => Promise<void>> = {};
+	const pi = {
+		registerFlag: () => {},
+		registerCommand: (name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> }) => {
+			commands[name] = def.handler;
+		},
+		on: (ev: string, fn: (event: unknown, ctx: unknown) => Promise<void> | void) => {
+			handlers[ev] = fn;
+		},
+		getFlag: () => undefined,
+		getSessionName: () => currentSessionName,
+		setSessionName: (name: string) => {
+			if (currentSessionName === name) return;
+			currentSessionName = name;
+			sessionNames.push(name);
+		},
+		appendEntry: (customType: string, data?: unknown) => {
+			appendedEntries.push(customType);
+			appendedData.push({ customType, data });
+			entries.push({ id: `generated-${entries.length}`, type: "custom", customType, data });
+		},
+	};
+	factory(pi);
+	const ctx = {
+		hasUI: true,
+		mode: "rpc",
+		model: TEST_MODEL,
+		thinkingLevel: "max",
+		sessionManager: {
+			getSessionId: () => currentSessionId,
+			getSessionFile: () => currentSessionFile,
+			getBranch: () => entries,
+		},
+		modelRegistry: {
+			find: (provider: string, id: string) => provider === TEST_MODEL.provider && id === TEST_MODEL.id ? TEST_MODEL : undefined,
+			getApiKeyAndHeaders: () => authImpl(),
+		},
+		ui: {
+			notify: (msg: string) => notifications.push(msg),
+			setStatus: () => {},
+			setWidget: () => {},
+			theme: { fg: (s: string) => s, bold: (s: string) => s },
+		},
+	};
+	return { handlers, commands, ctx };
+}
+
+test("agent_settled generates the first title from the final visible answer", async () => {
+	sessionNames.length = 0;
+	notifications.length = 0;
+	appendedEntries.length = 0;
+	titleCalls = 0;
+	lastOptions = {};
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: [{ type: "text", text: "请修复这个扩展问题" }] } },
+		{
+			id: "a1",
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{ type: "thinking", text: "隐藏思考" },
+					{ type: "text", text: "中间说明，不应进入标题素材" },
+					{ type: "toolCall", name: "read", arguments: { path: "秘密路径" } },
+				],
+			},
+		},
+		{ id: "r1", type: "message", message: { role: "toolResult", content: [{ type: "text", text: "工具结果不应进入标题素材" }] } },
+		{ id: "a2", type: "message", message: { role: "assistant", content: [{ type: "text", text: "最终回答已经完成修复，并确认验证结果正常。" }] } },
+	];
+	completeSimpleImpl = async () => ({
+		content: [{ type: "text", text: GOOD_TITLE }],
+		stopReason: "end",
+		usage: { input_tokens: 5, output_tokens: 8 },
+	});
+	const { handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
+	await new Promise((r) => setTimeout(r, 100));
+	expect(titleCalls).toBe(1);
+	expect(lastPrompt).toContain("请修复这个扩展问题");
+	expect(lastPrompt).toContain("最终回答已经完成修复");
+	expect(lastPrompt).not.toContain("中间说明");
+	expect(lastPrompt).not.toContain("秘密路径");
+	expect(lastPrompt).not.toContain("工具结果不应进入标题素材");
+	expect(lastPrompt).toContain("Describe the user's concrete goal or the outcome, not the act of chatting.");
+	expect(lastOptions.reasoning).toBe("max");
+	expect(lastOptions.maxTokens).toBe(4096);
+	expect(sessionNames).toEqual([GOOD_TITLE]);
+	expect(notifications.some((n) => n.includes("Session:"))).toBe(true);
+	// F2: the titled fact is persisted, not just kept in memory.
+	expect(appendedEntries).toContain("session-recap-title:title");
+});
+
+test("automatic recap uses a stable short-cache session key for each turn", async () => {
+	titleCalls = 0;
+	recapCalls = 0;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "第一轮有效问题" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "第一轮回答已经完成并确认结果正常。" } },
+	];
+	completeSimpleImpl = async () => ({ content: [{ type: "text", text: GOOD_TITLE }], stopReason: "end" });
+	const { handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
+	await new Promise((r) => setTimeout(r, 100));
+	expect(recapCalls).toBe(1);
+	expect(lastRecapOptions.cacheRetention).toBe("short");
+	expect(lastRecapOptions.reasoning).toBe("low");
+	expect(lastRecapOptions.sessionId).toMatch(/^recap-[0-9a-f]{58}$/);
+	const cacheSessionId = lastRecapOptions.sessionId;
+	expect(lastRecapPrompt).toContain("用户提问可能包含错别字，如发现请直接纠正");
+
+	entries.push(
+		{ id: "u2", type: "message", message: { role: "user", content: "第二轮有效问题" } },
+		{ id: "a2", type: "message", message: { role: "assistant", content: "第二轮回答已经完成并确认结果正常。" } },
+	);
+	await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
+	await new Promise((r) => setTimeout(r, 100));
+	expect(recapCalls).toBe(2);
+	expect(lastRecapOptions.sessionId).toBe(cacheSessionId);
+	expect(lastRecapPrompt).toContain("第二轮有效问题");
+	expect(lastRecapPrompt).not.toContain("第一轮有效问题");
+	await handlers["session_shutdown"]({}, ctx);
+});
+
+test("normalizes a single title separator to fullwidth punctuation", async () => {
+	sessionNames.length = 0;
+	titleCalls = 0;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: [{ type: "text", text: "请处理标题" }] } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "已完成标题生成并确认结果可以正常保存。" } },
+	];
+	completeSimpleImpl = async () => ({
+		content: [{ type: "text", text: "haitao hub reader:修复标题生成" }],
+		stopReason: "end",
+		usage: { input_tokens: 5, output_tokens: 8 },
+	});
+	recapSimpleImpl = async () => ({
+		content: [{ type: "text", text: JSON.stringify({ title: "haitao hub reader：修复标题生成", tasks: [{ title: "修复标题生成", status: "active" }] }) }],
+		stopReason: "end",
+	});
+	const { handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
+	await new Promise((r) => setTimeout(r, 100));
+	expect(sessionNames).toEqual(["haitao hub reader：修复标题生成"]);
+	await handlers["session_shutdown"]({}, ctx);
+});
+
+
+test("accepts mixed Latin/CJK title with punctuation", async () => {
+	sessionNames.length = 0;
+	titleCalls = 0;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "请修复标题" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "已经完成修复并确认结果正常。" } },
+	];
+	completeSimpleImpl = async () => ({
+		content: [{ type: "text", text: "Pi-Web Reader：修复会话标题" }],
+		stopReason: "end",
+	});
+	recapSimpleImpl = async () => ({
+		content: [{ type: "text", text: JSON.stringify({ title: "Pi-Web Reader：修复会话标题", tasks: [{ title: "修复会话标题", status: "active" }] }) }],
+		stopReason: "end",
+	});
+	const { handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
+	await new Promise((r) => setTimeout(r, 100));
+	expect(titleCalls).toBe(1);
+	expect(sessionNames).toEqual(["Pi-Web Reader：修复会话标题"]);
+});
+
+test("persisted TITLE_ENTRY blocks re-deriving the title after a reload", async () => {
+	sessionNames.length = 0;
+	notifications.length = 0;
+	appendedEntries.length = 0;
+	titleCalls = 0;
+	completeSimpleImpl = async () => ({
+		content: [{ type: "text", text: GOOD_TITLE }],
+		stopReason: "end",
+		usage: { input_tokens: 5, output_tokens: 8 },
+	});
+	currentSessionName = GOOD_TITLE;
+	entries = [
+		{
+			id: "t1",
+			type: "custom",
+			customType: "session-recap-title:title",
+			data: { title: GOOD_TITLE },
+		},
+		{ id: "u1", type: "message", message: { role: "user", content: "已有标题的会话" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "已有标题，不应在刷新后被重新生成。" } },
+	];
+	const { handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
+	await new Promise((r) => setTimeout(r, 100));
+	expect(titleCalls).toBe(0);
+	expect(sessionNames).toEqual([]); // title not overwritten after reload
+});
+
+test("session_start backfills a missing title for an already completed session", async () => {
+	sessionNames.length = 0;
+	titleCalls = 0;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "历史会话问题" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "历史会话回答已经完成并确认结果正常。" } },
+	];
+	completeSimpleImpl = async () => ({ content: [{ type: "text", text: GOOD_TITLE }], stopReason: "end" });
+	const { handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	await new Promise((r) => setTimeout(r, 100));
+	expect(titleCalls).toBe(1);
+	expect(sessionNames).toEqual([GOOD_TITLE]);
+});
+
+test("session_start resets title state when extension instance serves a new session", async () => {
+	sessionNames.length = 0;
+	titleCalls = 0;
+	currentSessionId = "session-1";
+	currentSessionFile = SESSION_FILE;
+	entries = [
+		{ id: "u-old", type: "message", message: { role: "user", content: "旧会话问题" } },
+		{ id: "a-old", type: "message", message: { role: "assistant", content: "旧会话回答已经完成并确认结果正常。" } },
+		{
+			id: "r-old",
+			type: "custom",
+			customType: "session-recap-title:result",
+			data: { title: GOOD_TITLE, stateKey: "old-state", recap: `○ ${GOOD_TITLE}\\n• 任务流转：\\n└─ 1.旧任务` },
+		},
+	];
+	completeSimpleImpl = async () => ({ content: [{ type: "text", text: GOOD_TITLE }], stopReason: "end" });
+	const { handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+
+	currentSessionId = "session-2";
+	currentSessionFile = SECOND_SESSION_FILE;
+	entries = [
+		{ id: "u-new", type: "message", message: { role: "user", content: "新会话问题" } },
+		{ id: "a-new", type: "message", message: { role: "assistant", content: "新会话回答已经完成并确认结果正常。" } },
+	];
+	await handlers["session_start"]({ type: "session_start", reason: "switch" }, ctx);
+	await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
+	await new Promise((r) => setTimeout(r, 100));
+
+	expect(titleCalls).toBe(1);
+	expect(sessionNames).toEqual([GOOD_TITLE]);
+	await handlers["session_shutdown"]({}, ctx);
+});
+
+test("session switch aborts an old title request before starting the new session", async () => {
+	sessionNames.length = 0;
+	titleCalls = 0;
+	currentSessionId = "session-1";
+	currentSessionFile = SESSION_FILE;
+	entries = [
+		{ id: "u-old", type: "message", message: { role: "user", content: "旧会话问题" } },
+		{ id: "a-old", type: "message", message: { role: "assistant", content: "旧会话回答已经完成并确认结果正常。" } },
+	];
+	let oldAborted = false;
+	completeSimpleImpl = (signal) => {
+		if (titleCalls > 1) return Promise.resolve({ content: [{ type: "text", text: GOOD_TITLE }], stopReason: "end" });
+		return new Promise((resolve, reject) => {
+			const abort = () => {
+				oldAborted = true;
+				reject(new Error("aborted"));
+			};
+			if (signal?.aborted) abort();
+			else signal?.addEventListener("abort", abort, { once: true });
+			void resolve;
+		});
+	};
+	const { handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
+	await new Promise((r) => setTimeout(r, 0));
+	expect(titleCalls).toBe(1);
+
+	currentSessionId = "session-2";
+	currentSessionFile = SECOND_SESSION_FILE;
+	entries = [
+		{ id: "u-new", type: "message", message: { role: "user", content: "新会话问题" } },
+		{ id: "a-new", type: "message", message: { role: "assistant", content: "新会话回答已经完成并确认结果正常。" } },
+	];
+	await handlers["session_start"]({ type: "session_start", reason: "switch" }, ctx);
+	await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
+	await new Promise((r) => setTimeout(r, 100));
+
+	expect(oldAborted).toBe(true);
+	expect(titleCalls).toBe(2);
+	expect(sessionNames).toEqual([GOOD_TITLE]);
+	await handlers["session_shutdown"]({}, ctx);
+});
+
+test("session switch releases the lock while auth lookup is pending", async () => {
+	sessionNames.length = 0;
+	titleCalls = 0;
+	currentSessionId = "session-1";
+	currentSessionFile = SESSION_FILE;
+	entries = [
+		{ id: "u-old", type: "message", message: { role: "user", content: "旧会话问题" } },
+		{ id: "a-old", type: "message", message: { role: "assistant", content: "旧会话回答已经完成并确认结果正常。" } },
+	];
+	let releaseAuth!: (value: unknown) => void;
+	let authCalls = 0;
+	authImpl = () => {
+		authCalls++;
+		if (authCalls === 1) return new Promise((resolve) => { releaseAuth = resolve; });
+		return Promise.resolve({ ok: true, apiKey: "k", headers: {}, env: {} });
+	};
+	completeSimpleImpl = async () => ({ content: [{ type: "text", text: GOOD_TITLE }], stopReason: "end" });
+	const { handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
+	await new Promise((r) => setTimeout(r, 0));
+	expect(authCalls).toBe(1);
+
+	currentSessionId = "session-2";
+	currentSessionFile = SECOND_SESSION_FILE;
+	entries = [
+		{ id: "u-new", type: "message", message: { role: "user", content: "新会话问题" } },
+		{ id: "a-new", type: "message", message: { role: "assistant", content: "新会话回答已经完成并确认结果正常。" } },
+	];
+	await handlers["session_start"]({ type: "session_start", reason: "switch" }, ctx);
+	await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
+	await new Promise((r) => setTimeout(r, 100));
+
+	expect(authCalls).toBe(3);
+	expect(sessionNames).toEqual([GOOD_TITLE]);
+	releaseAuth({ ok: true, apiKey: "k", headers: {}, env: {} });
+	await handlers["session_shutdown"]({}, ctx);
+});
+
+test("manual session name blocks automatic title generation", async () => {
+	sessionNames.length = 0;
+	titleCalls = 0;
+	currentSessionName = "用户自定义标题";
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "请完成这个任务" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "已完成这个任务并确认结果正常。" } },
+	];
+	completeSimpleImpl = async () => ({ content: [{ type: "text", text: GOOD_TITLE }], stopReason: "end" });
+	const { handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
+	await new Promise((r) => setTimeout(r, 100));
+	expect(titleCalls).toBe(0);
+	expect(sessionNames).toEqual([]);
+});
+
+test("manual rename after auto title is not overwritten by later recap", async () => {
+	sessionNames.length = 0;
+	titleCalls = 0;
+	currentSessionName = GOOD_TITLE;
+	entries = [
+		{ id: "t1", type: "custom", customType: "session-recap-title:title", data: { title: GOOD_TITLE } },
+		{ id: "u1", type: "message", message: { role: "user", content: "首个任务" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "首个任务已经完成并确认结果正常，同时保留足够的执行结果用于后续回顾。" } },
+	];
+	const { commands, handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	currentSessionName = "用户自定义标题";
+	recapSimpleImpl = async () => ({
+		content: [{ type: "text", text: JSON.stringify({ title: "后续项目：不应覆盖用户标题", tasks: [{ title: "后续任务", status: "active" }] }) }],
+		stopReason: "end",
+	});
+	await commands["recap"]("", ctx);
+	expect(currentSessionName).toBe("用户自定义标题");
+});
+
+test("each recap refreshes the cumulative task-flow title", async () => {
+	sessionNames.length = 0;
+	titleCalls = 0;
+	currentSessionName = GOOD_TITLE;
+	const aggregateTitle = "全任务流转：统一总标题";
+	entries = [
+		{ id: "t1", type: "custom", customType: "session-recap-title:title", data: { title: GOOD_TITLE } },
+		{ id: "u1", type: "message", message: { role: "user", content: "首个任务" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "首个任务已经完成并确认结果正常，准备继续维护后续工作，同时保留后续任务流转并核对新的状态变化。" } },
+		{
+			id: "r1",
+			type: "custom",
+			customType: "session-recap-title:result",
+			data: {
+				recap: `○ ${GOOD_TITLE}\n• 任务流转：\n└─ 1.首个任务 ✓`,
+				title: GOOD_TITLE,
+				tasks: [{ id: "task-1", title: "首个任务", status: "completed" }],
+				coverageEndEntryId: "a1",
+				revision: 1,
+			},
+		},
+	];
+	recapSimpleImpl = async () => ({
+		content: [{ type: "text", text: JSON.stringify({
+			title: aggregateTitle,
+			tasks: [
+				{ id: "task-1", title: "首个任务", status: "completed" },
+				{ title: "后续任务", status: "active" },
+			],
+		}) }],
+		stopReason: "end",
+	});
+	const { commands, handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	await commands["recap"]("", ctx);
+	const result = appendedData.find((entry) => entry.customType === "session-recap-title:result");
+	expect((result?.data as { title?: string })?.title).toBe(aggregateTitle);
+	expect(lastRecapPrompt).toContain("首个任务");
+	expect(lastRecapPrompt).toContain("Describe the user's concrete goal or the outcome, not the act of chatting.");
+	expect(sessionNames).toEqual([aggregateTitle]);
+});
+
+test("repairs an invalid Recap response before consuming automatic retry", async () => {
+	sessionNames.length = 0;
+	titleCalls = 0;
+	recapCalls = 0;
+	currentSessionName = GOOD_TITLE;
+	entries = [
+		{ id: "t1", type: "custom", customType: "session-recap-title:title", data: { title: GOOD_TITLE } },
+		{ id: "u1", type: "message", message: { role: "user", content: "修复 Recap 输出" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "已确认问题并完成验证，准备保存任务流转。" } },
+	];
+	let responses = 0;
+	recapSimpleImpl = async () => {
+		responses++;
+		if (responses === 1) return { content: [{ type: "text", text: "这不是合法的 Recap JSON" }], stopReason: "stop" };
+		return { content: [{ type: "text", text: GOOD_RECAP }], stopReason: "stop" };
+	};
+	const { handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
+	await new Promise((r) => setTimeout(r, 100));
+
+	expect(recapCalls).toBe(2);
+	expect(appendedData.some((entry) => entry.customType === "session-recap-title:result")).toBe(true);
+	expect(appendedData.some((entry) => entry.customType === "session-recap-title:attempt")).toBe(false);
+	expect(lastRecapPrompt).toContain("<invalid-output>");
+});
+
+test("title generation keeps retrying when Recap also fails", async () => {
+	sessionNames.length = 0;
+	titleCalls = 0;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "修复标题重试" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "首轮回答已经完成并确认结果正常。" } },
+	];
+	let attempts = 0;
+	recapSimpleImpl = async () => {
+		throw new Error("recap unavailable");
+	};
+	completeSimpleImpl = async () => {
+		attempts++;
+		if (attempts <= 3) throw new Error("temporary failure");
+		return { content: [{ type: "text", text: GOOD_TITLE }], stopReason: "end" };
+	};
+	const { handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	for (let i = 0; i < 3; i++) {
+		await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
+		await new Promise((r) => setTimeout(r, 40));
+	}
+	expect(titleCalls).toBe(3);
+	await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
+	await new Promise((r) => setTimeout(r, 100));
+	expect(titleCalls).toBe(4);
+	expect(sessionNames).toEqual([GOOD_TITLE]);
+});
+
+test("recap title accepts a direct concise title", async () => {
+	sessionNames.length = 0;
+	titleCalls = 0;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "侬好" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "已经完成这个任务并确认结果正常。" } },
+	];
+	completeSimpleImpl = async () => ({
+		content: [{ type: "text", text: "修复扩展问题并完成验证" }],
+		stopReason: "end",
+		usage: { input_tokens: 5, output_tokens: 3 },
+	});
+	recapSimpleImpl = async () => ({
+		content: [{ type: "text", text: JSON.stringify({ title: "修复扩展问题并完成验证", tasks: [{ title: "侬好测试", status: "active" }] }) }],
+		stopReason: "end",
+	});
+	const { handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
+	await new Promise((r) => setTimeout(r, 100));
+	expect(sessionNames).toEqual(["修复扩展问题并完成验证"]);
+});
+
+test("first title waits until the final answer settles", async () => {
+	sessionNames.length = 0;
+	titleCalls = 0;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "请完成这个任务" } },
+	];
+	completeSimpleImpl = async () => ({
+		content: [{ type: "text", text: GOOD_TITLE }],
+		stopReason: "end",
+		usage: { input_tokens: 5, output_tokens: 8 },
+	});
+	const { handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
+	await new Promise((r) => setTimeout(r, 100));
+	expect(titleCalls).toBe(0);
+	expect(sessionNames).toEqual([]);
+
+	entries.push({ id: "a1", type: "message", message: { role: "assistant", content: "已完成" } });
+	await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
+	await new Promise((r) => setTimeout(r, 100));
+	expect(titleCalls).toBe(1);
+	expect(lastPrompt).toContain("请完成这个任务");
+	expect(lastPrompt).toContain("已完成");
+	expect(sessionNames).toEqual([GOOD_TITLE]);
+});
+
+test("a successful Recap satisfies a failed initial title", async () => {
+	sessionNames.length = 0;
+	notifications.length = 0;
+	appendedEntries.length = 0;
+	titleCalls = 0;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "修复右键菜单" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "已完成首轮修复，并确认相关行为和验证结果正常。" } },
+	];
+	completeSimpleImpl = async () => {
+		throw new Error("api down");
+	};
+	const { handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
+	await new Promise((r) => setTimeout(r, 100));
+	expect(titleCalls).toBe(1);
+	// Successful cumulative Recap supplies the authoritative title and ends the
+	// redundant first-title retry path.
+	expect(sessionNames).toEqual([GOOD_TITLE]);
+
+	entries.push(
+		{ id: "u2", type: "message", message: { role: "user", content: "继续处理其他问题" } },
+		{ id: "a2", type: "message", message: { role: "assistant", content: "后续问题也已经完成处理并确认结果。" } },
+	);
+	completeSimpleImpl = async () => ({
+		content: [{ type: "text", text: GOOD_TITLE }],
+		stopReason: "end",
+		usage: { input_tokens: 5, output_tokens: 8 },
+	});
+	await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
+	await new Promise((r) => setTimeout(r, 100));
+	expect(titleCalls).toBe(1);
+	expect(lastPrompt).toContain("修复右键菜单");
+	expect(lastPrompt).toContain("已完成首轮修复");
+	expect(lastPrompt).not.toContain("继续处理其他问题");
+	expect(sessionNames).toEqual([GOOD_TITLE]);
+});
+
+test("a failed first title retries without another settled answer", async () => {
+	sessionNames.length = 0;
+	notifications.length = 0;
+	titleCalls = 0;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "修复标题重试" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "首轮回答已经完成并确认结果正常。" } },
+	];
+	let calls = 0;
+	recapSimpleImpl = async () => {
+		throw new Error("recap unavailable");
+	};
+	completeSimpleImpl = async () => {
+		calls++;
+		if (calls === 1) throw new Error("temporary failure");
+		return { content: [{ type: "text", text: GOOD_TITLE }], stopReason: "end" };
+	};
+	const { handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	const originalSetTimeout = globalThis.setTimeout;
+	globalThis.setTimeout = ((handler: (...args: any[]) => void, _delay?: number, ...args: any[]) =>
+		originalSetTimeout(handler, 0, ...args)) as typeof setTimeout;
+	try {
+		await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
+		await new Promise((resolve) => originalSetTimeout(resolve, 50));
+		expect(titleCalls).toBe(2);
+		expect(sessionNames).toEqual([GOOD_TITLE]);
+	} finally {
+		globalThis.setTimeout = originalSetTimeout;
+	}
+});

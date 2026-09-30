@@ -1,0 +1,1799 @@
+/**
+ * session-recap-title
+ *
+ * Own combined recap and AI session-title plugin. Normally one model call
+ * returns the multi-task recap and a short Chinese title; an
+ * explicitly configured fallback may make one additional call.
+ *
+ * Titles: after the first agent run settles (or a deferred session-start
+ * backfill for an already completed session), a title-only model call uses
+ * the first user prompt and that turn's final visible answer (tool
+ * calls/results and thinking are excluded), so the session gets a useful name
+ * from both the request and its outcome. The call inherits the active model and thinking
+ * level; one persisted marker allows at most one first title per session,
+ * failures stay retryable, and the Recap carries a title meanwhile.
+ *
+ * Recap for pi, generated immediately after the third effective user question
+ * in a settled agent run. New input invalidates Recap/edit work; session
+ * switching, branching, compaction, deletion, or migration invalidates all
+ * in-flight work. Persisted
+ * count anchors allow an interrupted threshold recap to resume, while archived
+ * or deleted sessions fail the session-file identity check.
+ * Automatic recaps stay non-modal but always park a static widget above the
+ * editor and send a low-noise notification; explicit `/recap` also opens the
+ * editor popup.
+ *
+ * Recap content is intentionally small and structural: one circle/title line
+ * followed by an ordered tree of task-flow nodes. The model maintains that tree
+ * from the previous recap plus user prompts and each turn's final visible answer;
+ * thinking blocks, tool calls, and tool results are excluded from the model input.
+ *
+ * Model: defaults to the user's currently active model with cache writes
+ * disabled. This piggybacks on whatever auth the user already has configured
+ * (including custom providers) so there are no login surprises. Override
+ * explicitly with `--recap-model "<provider>/<id>"`; use
+ * `--recap-fallback-model "<provider>/<id>"` for an explicit failure fallback.
+ *
+ * Flags:
+ *   --recap-disable            Disable the automatic recap entirely
+ *   --recap-model <p/id>       Override the default (active) model
+ *   --recap-fallback-model <p/id>
+ *                              Try this model once when the primary fails
+ *
+ * Commands:
+ *   /recap                     Force-generate a recap right now
+ *   /recap-view                Show and edit the latest saved recap
+ */
+
+import { statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { completeSimple, getModel } from "@earendil-works/pi-ai/compat";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { countEffectiveQuestionsSinceRecap, isContinuationPrompt, RECAP_QUESTION_THRESHOLD } from "./lib/question-threshold";
+
+type ContentBlock = {
+	type?: string;
+	text?: string;
+	name?: string;
+	arguments?: Record<string, unknown>;
+};
+
+type Entry = {
+	id?: string;
+	parentId?: string;
+	timestamp?: string;
+	type: string;
+	customType?: string;
+	data?: unknown;
+	summary?: string; // compaction / branch_summary entries
+	message?: {
+		role?: string;
+		content?: unknown;
+		toolName?: string;
+		stopReason?: string;
+		errorMessage?: string;
+	};
+};
+
+type Model = Parameters<typeof completeSimple>[0];
+type AuxiliaryReasoning = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+// Inherit active chat effort; pi-ai represents "off" by omitting reasoning.
+function currentReasoning(ctx: ExtensionContext): AuxiliaryReasoning | undefined {
+	const level = ctx.thinkingLevel;
+	return level === "off" ? undefined : level ?? "low";
+}
+
+type RecapReason = "manual" | "count";
+type RecapTaskStatus = "active" | "completed" | "paused" | "blocked";
+type RecapTask = {
+	id?: string;
+	title: string;
+	status: RecapTaskStatus;
+};
+type RecapUsage = {
+	input?: number;
+	output?: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+	reasoning?: number;
+	totalTokens?: number;
+};
+type RecapResult = {
+	recap: string;
+	title?: string;
+	tasks?: RecapTask[];
+	usage?: RecapUsage;
+	stateKey?: string;
+	completedAt?: number;
+	revision?: number;
+	parentRevision?: number;
+	coverageEndEntryId?: string;
+};
+type RecapPayload = {
+	context?: unknown;
+	overview?: unknown;
+	background?: unknown;
+	currentTask?: unknown;
+	tasks?: unknown;
+	current?: unknown;
+	decisions?: unknown;
+	constraints?: unknown;
+	blockers?: unknown;
+	nextSteps?: unknown;
+	criticalContext?: unknown;
+	next?: unknown;
+	recap?: unknown;
+	title?: unknown;
+};
+type SavedRecapEntry = RecapPayload & {
+	stateKey?: unknown;
+	usage?: unknown;
+	completedAt?: unknown;
+	revision?: unknown;
+	parentRevision?: unknown;
+	coverageEndEntryId?: unknown;
+};
+type RecapAttemptEntry = { stateKey?: unknown; attempts?: unknown; failedAt?: unknown };
+type RecapAnchor = {
+	stateKey: string;
+	sessionKey: string;
+	sessionFile: SessionFileSnapshot;
+	conversationAnchor?: string;
+	completedAt: number;
+	inputVersion?: number;
+};
+
+type SessionFileSnapshot = {
+	path: string;
+	dev: number;
+	ino: number;
+	birthtimeMs?: number;
+};
+
+type RequestKind = "title" | "recap" | "edit";
+type ActiveRequest = {
+	kind: RequestKind;
+	generation: number;
+	controller: AbortController;
+	canceled: boolean;
+};
+const WIDGET_KEY = "Recap";
+const RECAP_ENTRY = "session-recap-title:result";
+const RECAP_ANCHOR_ENTRY = "session-recap-title:anchor";
+const RECAP_ATTEMPT_ENTRY = "session-recap-title:attempt";
+// First-title completion marker: persisted so a page refresh cannot silently
+// reset the "already titled" fact (memory alone lives shorter than the session).
+const TITLE_ENTRY = "session-recap-title:title";
+const MANUAL_TITLE_ENTRY = "session-recap-title:manual-title";
+const MIN_TITLE_WORDS = 4;
+const MAX_TITLE_WORDS = 12;
+const MIN_TITLE_CJK = 8;
+const MAX_TITLE_CJK = 24;
+const TITLE_LENGTH_GUIDANCE = "- title 长度控制：中文（或以中文为主）标题控制在 8-24 个字符；空格分词语言控制在 4-12 个词。不要为了塞入背景、过程或下一步而超长。";
+const TITLE_FORMAT_GUIDANCE = [
+	"- title 必须严格采用“具体的任务和项目：具体做的事情”格式，只保留一个标题，不要加引号、标签、Markdown 或解释。",
+	"- 冒号前写当前会话实际处理的具体任务和项目；冒号后写当前具体做的事情、目标或结果。两边都要具体，不要写“会话”“项目”“任务”“聊天”“总结”等泛称。",
+	"- 只使用一个全角冒号；不要把大背景、关键决定、阻塞或下一步写进 title。",
+	"- 同一任务和项目的细化、修复、验证仍保持同一标题；只有任务或项目确实切换时才更新 title。",
+	TITLE_LENGTH_GUIDANCE,
+].join("\n");
+const STATUS_KEY = "session-recap-status";
+
+const RECAP_RETRY_DELAY_MS = 60 * 1000;
+const MAX_AUTO_ATTEMPTS = 2;
+// Boundedness: every operation holding the in-flight lock must eventually
+// finish. Model calls (network) and modal popups (page may be gone) get hard
+// ceilings; exceeding them goes through the existing failure path.
+const MODEL_CALL_TIMEOUT_MS = 180 * 1000;
+const UI_REQUEST_TIMEOUT_MS = 60 * 1000;
+
+// First-answer title: first user prompt plus that turn's final visible answer.
+const TITLE_PROMPT_CHARS = 2000;
+const FIRST_TITLE_FAILURE_NOTICE_AFTER = 3;
+const FIRST_TITLE_RETRY_BASE_DELAY_MS = RECAP_RETRY_DELAY_MS;
+const FIRST_TITLE_RETRY_MAX_DELAY_MS = 10 * 60 * 1000;
+
+// Task-framing context limits (tier 1 of the transcript).
+const EARLIER_USER_PROMPTS = 4;
+const EARLIER_PROMPT_CHARS = 300;
+const COMPACTION_SUMMARY_CHARS = 600;
+
+// Model input cap. The dedupe fingerprint hashes exactly this capped prompt
+// payload, so irrelevant session metadata or over-cap transcript changes do
+// not spend another recap call.
+const TRANSCRIPT_CHAR_CAP = 12000;
+
+// Task-flow node limit. Keep each tree label compact; number of nodes is
+// intentionally unbounded so the full task history remains visible.
+const MAX_TASK_TITLE_CHARS = 100;
+
+// Widget body wrapping.
+const WRAP_WIDTH = 100;
+
+// --- helpers -----------------------------------------------------------------
+
+// A captured ExtensionContext becomes stale (throws on access) after a reload
+// or session replacement — e.g. when the pi-web page refreshes, which can skip
+// the session_shutdown event. Probe before touching a captured ctx after an
+// await boundary or in a timer callback; every guard also protects the
+// sibling calls that run synchronously right after it.
+function isCtxLive(ctx: ExtensionContext): boolean {
+	try {
+		void ctx.sessionManager.getSessionId();
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+// UI calls are best-effort side effects: a dead page must never break the
+// generation pipeline or hold the in-flight lock. Everything UI goes through
+// this wrapper, which swallows both sync throws and promise rejections.
+async function safeUi<T>(fn: () => Promise<T> | T): Promise<T | undefined> {
+	try {
+		return await fn();
+	} catch {
+		return undefined;
+	}
+}
+
+// Fire-and-forget background tasks must never surface as unhandled rejections
+// (Node 22 defaults to throw on unhandled rejection, and pi's RPC mode has no
+// global handler — one leaked rejection would take the server process down).
+const fire = (promise: Promise<unknown>): void => {
+	void promise.catch((err) => {
+		console.error(
+			"[session-recap-title] background task failed:",
+			err instanceof Error ? err.message : String(err),
+		);
+	});
+};
+
+function splitModel(spec: string): { provider: string; id: string } | undefined {
+	const idx = spec.indexOf("/");
+	if (idx <= 0) return undefined;
+	return { provider: spec.slice(0, idx), id: spec.slice(idx + 1) };
+}
+
+function awaitWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+	if (signal.aborted) return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error("Operation aborted"));
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new Error("Operation aborted"));
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(error) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+}
+
+function operationDeadline(signal?: AbortSignal): AbortSignal {
+	return signal
+		? AbortSignal.any([signal, AbortSignal.timeout(MODEL_CALL_TIMEOUT_MS)])
+		: AbortSignal.timeout(MODEL_CALL_TIMEOUT_MS);
+}
+
+function trimText(text: string, limit: number): string {
+	const units = Array.from(text);
+	if (units.length <= limit) return text;
+	const marker = "\n…\n";
+	const available = Math.max(2, limit - Array.from(marker).length);
+	const head = Math.ceil(available / 2);
+	const tail = Math.max(1, available - head);
+	return `${units.slice(0, head).join("")}${marker}${units.slice(-tail).join("")}`;
+}
+
+
+function snapshotSessionFile(ctx: ExtensionContext): SessionFileSnapshot | undefined {
+	const filePath = ctx.sessionManager.getSessionFile();
+	if (!filePath) return undefined;
+	try {
+		const stats = statSync(filePath);
+		return { path: filePath, dev: stats.dev, ino: stats.ino, birthtimeMs: stats.birthtimeMs };
+	} catch {
+		return undefined;
+	}
+}
+
+function sessionFileIsUnchanged(ctx: ExtensionContext, snapshot: SessionFileSnapshot | undefined): boolean {
+	if (!snapshot || ctx.sessionManager.getSessionFile() !== snapshot.path) return false;
+	try {
+		const stats = statSync(snapshot.path);
+		return (
+			stats.dev === snapshot.dev &&
+			stats.ino === snapshot.ino &&
+			(snapshot.birthtimeMs === undefined || stats.birthtimeMs === snapshot.birthtimeMs)
+		);
+	} catch {
+		return false;
+	}
+}
+
+function extractText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	const parts: string[] = [];
+	for (const part of content) {
+		if (!part || typeof part !== "object") continue;
+		const b = part as ContentBlock;
+		if (b.type === "text" && typeof b.text === "string") parts.push(b.text);
+	}
+	return parts.join("\n");
+}
+
+function extractToolCalls(content: unknown): string[] {
+	if (!Array.isArray(content)) return [];
+	const out: string[] = [];
+	for (const part of content) {
+		if (!part || typeof part !== "object") continue;
+		const b = part as ContentBlock;
+		if (b.type !== "toolCall" || typeof b.name !== "string") continue;
+		const args = b.arguments ?? {};
+		const summary = JSON.stringify(args).slice(0, 280);
+		out.push(`- ${b.name}(${summary})`);
+	}
+	return out;
+}
+
+function getConversationAnchor(entries: Entry[]): string | undefined {
+	const entry = [...entries]
+		.reverse()
+		.find((candidate) => candidate.type === "message" || candidate.type === "compaction" || candidate.type === "branch_summary");
+	if (!entry) return undefined;
+	return entry.id ?? `${entry.type}:${entry.timestamp ?? ""}`;
+}
+
+function getLastCompletedAssistant(entries: Entry[]): Entry | undefined {
+	const entry = [...entries]
+		.reverse()
+		.find((candidate) => candidate.type === "message" || candidate.type === "compaction" || candidate.type === "branch_summary");
+	if (
+		!entry ||
+		entry.type !== "message" ||
+		entry.message?.role !== "assistant" ||
+		!extractText(entry.message.content).trim() ||
+		extractToolCalls(entry.message.content).length > 0 ||
+		entry.message.stopReason === "error" ||
+		entry.message.stopReason === "aborted"
+	) {
+		return undefined;
+	}
+	return entry;
+}
+
+/** First user turn for title generation: prompt plus final visible answer only. */
+export function buildFirstAnswerTitleSource(entries: Entry[]): string | undefined {
+	let prompt: string | undefined;
+	let answer: string | undefined;
+
+	for (const entry of entries) {
+		if (entry.type !== "message" || !entry.message?.role) continue;
+		const text = extractText(entry.message.content).trim();
+		if (entry.message.role === "user") {
+			if (prompt !== undefined) break;
+			if (text) prompt = trimText(text, 1200);
+			continue;
+		}
+		if (prompt === undefined || entry.message.role !== "assistant") continue;
+		// Failed/aborted assistant entries are not valid title answers.
+		if (entry.message.stopReason === "error" || entry.message.stopReason === "aborted") {
+			answer = undefined;
+			continue;
+		}
+		if (extractToolCalls(entry.message.content).length > 0) {
+			answer = undefined;
+		} else if (text) {
+			answer = trimText(text, 1200);
+		}
+	}
+
+	if (!prompt || !answer || isContinuationPrompt(prompt)) return undefined;
+	return trimText(`User: ${prompt}\nAssistant: ${answer}`, TITLE_PROMPT_CHARS);
+}
+
+function entryTimestamp(entry: Entry | undefined, fallback: number): number {
+	const parsed = entry?.timestamp ? Date.parse(entry.timestamp) : NaN;
+	return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function normalizeSessionFileSnapshot(value: unknown): SessionFileSnapshot | undefined {
+	if (!value || typeof value !== "object") return undefined;
+	const raw = value as Record<string, unknown>;
+	if (typeof raw.path !== "string" || typeof raw.dev !== "number" || typeof raw.ino !== "number") return undefined;
+	return {
+		path: raw.path,
+		dev: raw.dev,
+		ino: raw.ino,
+		...(typeof raw.birthtimeMs === "number" ? { birthtimeMs: raw.birthtimeMs } : {}),
+	};
+}
+
+function readLatestSettledAnchor(ctx: ExtensionContext): RecapAnchor | undefined {
+	for (const entry of [...(ctx.sessionManager.getBranch() as Entry[])].reverse()) {
+		if (entry.type !== "custom" || entry.customType !== RECAP_ANCHOR_ENTRY) continue;
+		const data = entry.data as Record<string, unknown> | undefined;
+		if (!data || typeof data.stateKey !== "string" || typeof data.sessionKey !== "string") continue;
+		const sessionFile = normalizeSessionFileSnapshot(data.sessionFile);
+		if (!sessionFile || typeof data.completedAt !== "number") continue;
+		return {
+			stateKey: data.stateKey,
+			sessionKey: data.sessionKey,
+			sessionFile,
+			...(typeof data.conversationAnchor === "string" ? { conversationAnchor: data.conversationAnchor } : {}),
+			completedAt: data.completedAt,
+		};
+	}
+	return undefined;
+}
+
+function readLatestRecapAttempt(ctx: ExtensionContext, stateKey: string): { attempts: number; failedAt?: number } | undefined {
+	for (const entry of [...(ctx.sessionManager.getBranch() as Entry[])].reverse()) {
+		if (entry.type !== "custom" || entry.customType !== RECAP_ATTEMPT_ENTRY) continue;
+		const data = entry.data as RecapAttemptEntry | undefined;
+		if (data?.stateKey !== stateKey) continue;
+		const attempts = typeof data.attempts === "number" && Number.isFinite(data.attempts) ? Math.max(0, data.attempts) : 0;
+		const failedAt = typeof data.failedAt === "number" && Number.isFinite(data.failedAt) ? data.failedAt : undefined;
+		return { attempts, ...(failedAt === undefined ? {} : { failedAt }) };
+	}
+	return undefined;
+}
+
+/**
+ * Two-tier transcript:
+ *
+ *   Tier 1 — task framing (cheap): the most recent compaction/branch summary
+ *   if present, plus the last few *user* prompts before the latest one,
+ *   trimmed hard. This is what lets the model state the high-level task
+ *   instead of parroting the last tool call. (Claude Code feeds the last 30
+ *   raw messages to Haiku for this; we're on the active model, so we keep the
+ *   framing to user prompts only — old tool results add cost, not
+ *   orientation.)
+ *
+ *   Tier 2 — recent detail: everything since the last user message, with the
+ *   same per-item trimming as before (assistant text, tool calls, results).
+ */
+function buildTranscript(entries: Entry[]): string {
+	const userIdxs: number[] = [];
+	for (let i = 0; i < entries.length; i++) {
+		const e = entries[i];
+		if (e.type === "message" && e.message?.role === "user") userIdxs.push(i);
+	}
+	const lastUserIdx = userIdxs.length > 0 ? userIdxs[userIdxs.length - 1] : -1;
+
+	const lines: string[] = [];
+
+	// Tier 1a: most recent compaction / branch summary — already-distilled task context.
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const e = entries[i];
+		if (
+			(e.type === "compaction" || e.type === "branch_summary") &&
+			typeof e.summary === "string" &&
+			e.summary.trim()
+		) {
+			lines.push(`Session summary so far: ${e.summary.trim().slice(0, COMPACTION_SUMMARY_CHARS)}`);
+			break;
+		}
+	}
+
+	// Tier 1b: earlier user prompts (task framing), oldest → newest.
+	const earlier = userIdxs.slice(0, -1).slice(-EARLIER_USER_PROMPTS);
+	const earlierLines: string[] = [];
+	for (const i of earlier) {
+		const t = extractText(entries[i].message?.content).trim();
+		if (t) earlierLines.push(`- ${t.slice(0, EARLIER_PROMPT_CHARS)}`);
+	}
+	if (earlierLines.length > 0) {
+		lines.push("Earlier user prompts (task framing):");
+		lines.push(...earlierLines);
+	}
+
+	// Tier 2: full compact detail since the last user message (inclusive).
+	const slice = lastUserIdx >= 0 ? entries.slice(lastUserIdx) : entries;
+	const detail: string[] = [];
+	for (const e of slice) {
+		if (e.type !== "message" || !e.message?.role) continue;
+		const role = e.message.role;
+		if (role === "user") {
+			const t = extractText(e.message.content).trim();
+			if (t) detail.push(`User: ${trimText(t, 1200)}`);
+		} else if (role === "assistant") {
+			const t = extractText(e.message.content).trim();
+			if (t) detail.push(`Assistant: ${trimText(t, 1200)}`);
+			const calls = extractToolCalls(e.message.content);
+			if (calls.length) detail.push(...calls);
+		} else if (role === "toolResult") {
+			const t = extractText(e.message.content).trim();
+			const name = e.message.toolName ?? "tool";
+			if (t) detail.push(`Result(${name}): ${t.slice(0, 400)}`);
+		}
+	}
+	if (detail.length > 0) {
+		lines.push("Recent activity (since the user's last message):");
+		lines.push(...detail);
+	}
+
+	return lines.join("\n");
+}
+
+/**
+ * Build only task-relevant model input after the previous recap. Keep every user
+ * message and the latest text-only assistant answer in each user turn. Tool
+ * calls/results and thinking blocks are execution noise, not recap context.
+ */
+export function buildConversationDelta(entries: Entry[], previous?: RecapResult): string {
+	let start = 0;
+	if (previous?.coverageEndEntryId) {
+		const end = entries.findIndex((entry) => entry.id === previous.coverageEndEntryId);
+		if (end >= 0) start = end + 1;
+	}
+	const lines: string[] = [];
+	let currentUser: string | undefined;
+	let currentAssistant: string | undefined;
+
+	const flushTurn = () => {
+		if (currentUser) lines.push(`User: ${currentUser}`);
+		if (currentAssistant) lines.push(`Assistant: ${currentAssistant}`);
+		currentUser = undefined;
+		currentAssistant = undefined;
+	};
+
+	for (const entry of entries.slice(start)) {
+		if (entry.type === "compaction" || entry.type === "branch_summary") {
+			flushTurn();
+			if (entry.summary?.trim()) lines.push(`Summary: ${entry.summary.trim().slice(0, COMPACTION_SUMMARY_CHARS)}`);
+			continue;
+		}
+		if (entry.type !== "message" || !entry.message?.role) continue;
+		const role = entry.message.role;
+		const text = extractText(entry.message.content).trim();
+		if (role === "user") {
+			flushTurn();
+			if (text) currentUser = trimText(text, 1200);
+		} else if (role === "assistant") {
+			// A tool call marks preceding assistant text as intermediate work.
+			// The next text-only assistant entry is the visible final answer.
+			if (extractToolCalls(entry.message.content).length > 0) {
+				currentAssistant = undefined;
+			} else if (text) {
+				currentAssistant = trimText(text, 1200);
+			}
+		}
+		// toolResult entries are deliberately ignored.
+	}
+	flushTurn();
+	return trimText(lines.join("\n"), TRANSCRIPT_CHAR_CAP);
+}
+
+function recapStateKey(transcript: string): string {
+	return createHash("sha256").update(trimText(transcript, TRANSCRIPT_CHAR_CAP)).digest("hex");
+}
+
+/**
+ * Only draft a recap if there has been real agent activity since the last user
+ * message: at least one tool call, or ~30+ words of assistant text.
+ */
+function hasMeaningfulActivity(entries: Entry[]): boolean {
+	let lastUserIdx = -1;
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const e = entries[i];
+		if (e.type === "message" && e.message?.role === "user") {
+			lastUserIdx = i;
+			break;
+		}
+	}
+	const tail = lastUserIdx >= 0 ? entries.slice(lastUserIdx + 1) : entries;
+	let assistantChars = 0;
+	let toolCalls = 0;
+	for (const e of tail) {
+		if (e.type !== "message") continue;
+		if (e.message?.role === "assistant") {
+			if (e.message.stopReason === "error" || e.message.stopReason === "aborted") continue;
+			const t = extractText(e.message.content);
+			// Count non-whitespace characters, not space-separated words: CJK
+			// replies have no word separators, so word counting made any
+			// tool-free Chinese answer look "inactive" and skipped the recap.
+			assistantChars += Array.from(t.replace(/\s+/g, "")).length;
+			toolCalls += extractToolCalls(e.message.content).length;
+		}
+	}
+	return toolCalls > 0 || assistantChars >= 30;
+}
+
+// Align task rows with rpiv-todo's overlay glyphs: pending=○, in_progress=◐,
+// completed=✓, deleted=✗. Recap-only paused/blocked borrow ○/✗ by design.
+// ponytail: force glyph parity; remove borrowed mappings when status models converge.
+function taskStatusMarker(status: RecapTaskStatus): string {
+	return status === "completed" ? " ✓" : status === "blocked" ? " ✗" : status === "paused" ? " ○" : " ◐";
+}
+
+function formatTaskFlow(title: string, tasks: RecapTask[]): string {
+	const normalizedTitle = normalizeTitle(title);
+	if (!normalizedTitle || tasks.length === 0) return "";
+	const taskLines = tasks.map((task, index) => {
+		const branch = index === tasks.length - 1 ? "└─" : "├─";
+		return `${branch} ${index + 1}.${task.title}${taskStatusMarker(task.status)}`;
+	});
+	return [`○ ${normalizedTitle}`, "• 任务流转：", ...taskLines].join("\n");
+}
+
+function parseTaskFlowText(text: string): { title: string; tasks: RecapTask[] } | undefined {
+	const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+	const titleLine = lines.find((line) => line.startsWith("○ "));
+	if (!titleLine) return undefined;
+	const title = normalizeTitle(titleLine.slice(2));
+	if (!title) return undefined;
+
+	const tasks: RecapTask[] = [];
+	for (const line of lines) {
+		const match = line.match(/^(?:├─|└─)\s*\d+\.\s*(.+)$/u);
+		if (!match) continue;
+		let taskTitle = match[1].trim();
+		let status: RecapTaskStatus = "active";
+		const marker = taskTitle.match(/\s+(✓|◐|○|✗|!|…)$/u)?.[1];
+		if (marker) {
+			status = marker === "✓" ? "completed" : marker === "◐" ? "active" : marker === "○" || marker === "…" ? "paused" : "blocked";
+			taskTitle = taskTitle.slice(0, -marker.length).trim();
+		}
+		const legacyStatus = taskTitle.match(/\s*（(已完成|进行中|已暂停|受阻|阻塞)）$/u)?.[1];
+		if (legacyStatus) {
+			status = legacyStatus === "已完成" ? "completed" : legacyStatus === "已暂停" ? "paused" : legacyStatus === "受阻" || legacyStatus === "阻塞" ? "blocked" : "active";
+			taskTitle = taskTitle.slice(0, -legacyStatus.length - 2).trim();
+		}
+		if (taskTitle) tasks.push({ title: taskTitle.slice(0, MAX_TASK_TITLE_CHARS), status });
+	}
+	return tasks.length > 0 ? { title, tasks } : undefined;
+}
+
+/** Latin/digit word units for space-separated titles. Never mid-word slice. */
+function titleUnits(value: string): string[] {
+	const units: string[] = [];
+	const re = /[A-Za-z0-9]+(?:['\u2019-][A-Za-z0-9]+)?|\p{L}+|\p{N}+/gu;
+	let match: RegExpExecArray | null;
+	while ((match = re.exec(value)) !== null) units.push(match[0]);
+	return units;
+}
+
+function joinTitleUnits(units: string[]): string {
+	let out = "";
+	for (const unit of units) {
+		if (!out) {
+			out = unit;
+			continue;
+		}
+		const previousLatin = /[A-Za-z0-9]$/.test(out);
+		const nextLatin = /^[A-Za-z0-9]/.test(unit);
+		out += previousLatin && nextLatin ? ` ${unit}` : unit;
+	}
+	return out;
+}
+
+function isPrimarilyCjk(value: string): boolean {
+	const han = (value.match(/\p{Script=Han}/gu) ?? []).length;
+	if (han === 0) return false;
+	const letters = (value.match(/\p{L}/gu) ?? []).length;
+	return han >= Math.max(1, Math.ceil(letters / 2));
+}
+
+function normalizeTitle(value: string): string {
+	let text = value.trim();
+	text = text.replace(/^(?:session\s+title|title|\u6807\u9898)\s*[:\uff1a-]\s*/i, "");
+	text = text.replace(/^["'`\u201c\u2018\u300c\u300e]+|["'`\u201d\u2019\u300d\u300f]+$/g, "").trim();
+	text = text.split(/\r?\n/, 1)[0]?.trim() ?? "";
+	if (!text) return "";
+
+	if ((text.match(/[:\uff1a]/gu) ?? []).length !== 1) return "";
+	const separator = text.match(/\s*[:\uff1a]\s*/u);
+	let project = "";
+	let task = "";
+	if (separator?.index !== undefined) {
+		project = text.slice(0, separator.index).trim();
+		task = text.slice(separator.index + separator[0].length).trim();
+		if (!project || !task) return "";
+		text = `${project}：${task}`.replace(/\s+/g, " ").trim();
+	} else {
+		return "";
+	}
+
+	const chars = Array.from(text);
+	if (isPrimarilyCjk(text)) {
+		if (chars.length < MIN_TITLE_CJK) return "";
+		const available = MAX_TITLE_CJK - 1;
+		const projectChars = Array.from(project);
+		const taskChars = Array.from(task);
+		let projectLimit = Math.min(projectChars.length, Math.max(1, Math.floor(available / 2)));
+		let taskLimit = Math.min(taskChars.length, Math.max(1, available - projectLimit));
+		let remaining = available - projectLimit - taskLimit;
+		const projectExtra = Math.min(remaining, Math.max(0, projectChars.length - projectLimit));
+		projectLimit += projectExtra;
+		remaining -= projectExtra;
+		taskLimit += Math.min(remaining, Math.max(0, taskChars.length - taskLimit));
+		return `${projectChars.slice(0, projectLimit).join("")}：${taskChars.slice(0, taskLimit).join("")}`.trim();
+	}
+
+	const units = titleUnits(text);
+	// Mixed Latin/CJK titles such as "Pi-Web Reader：修复会话标题" have only
+	// three lexical units, although both sides of the separator are specific.
+	// Accept them when they meet the CJK character bound; pure short Latin
+	// titles still require the normal word-count bound.
+	if (units.length < MIN_TITLE_WORDS) {
+		if (!/\p{Script=Han}/u.test(text) || chars.length < MIN_TITLE_CJK || chars.length > MAX_TITLE_CJK) return "";
+		return text;
+	}
+	if (units.length <= MAX_TITLE_WORDS) return text;
+	const projectUnits = titleUnits(project);
+	const taskUnits = titleUnits(task);
+	const limitedProject = projectUnits.slice(0, Math.max(1, MAX_TITLE_WORDS - 1));
+	const limitedTask = taskUnits.slice(0, MAX_TITLE_WORDS - limitedProject.length);
+	if (!limitedProject.length || !limitedTask.length) return "";
+	return `${joinTitleUnits(limitedProject)}：${joinTitleUnits(limitedTask)}`;
+}
+
+function cleanRecapField(value: unknown, limit: number): string {
+	return typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, limit) : "";
+}
+
+function normalizeTaskStatus(value: unknown): RecapTaskStatus {
+	return value === "completed" || value === "paused" || value === "blocked" ? value : "active";
+}
+
+function normalizeTask(value: unknown): RecapTask | undefined {
+	if (!value || typeof value !== "object") return undefined;
+	const raw = value as Record<string, unknown>;
+	const title = cleanRecapField(raw.title ?? raw.text, MAX_TASK_TITLE_CHARS);
+	if (!title) return undefined;
+	const id = cleanRecapField(raw.id, 80);
+	return {
+		...(id ? { id } : {}),
+		title,
+		status: normalizeTaskStatus(raw.status),
+	};
+}
+
+function normalizeTasks(value: unknown): RecapTask[] {
+	if (!Array.isArray(value)) return [];
+	return value.map(normalizeTask).filter((task): task is RecapTask => Boolean(task));
+}
+
+function mergeTaskFlow(previous: RecapTask[], proposed: RecapTask[]): RecapTask[] {
+	if (previous.length === 0) return proposed;
+	const used = new Set<number>();
+	const merged = previous.map((task) => {
+		const index = proposed.findIndex((candidate, candidateIndex) => {
+			if (used.has(candidateIndex)) return false;
+			return Boolean(task.id && candidate.id && task.id === candidate.id) || task.title === candidate.title;
+		});
+		if (index < 0) return task;
+		used.add(index);
+		return { ...task, ...proposed[index], ...(task.id ? { id: task.id } : {}) };
+	});
+	return [...merged, ...proposed.filter((_task, index) => !used.has(index))];
+}
+
+function assignTaskIds(tasks: RecapTask[], previous: RecapTask[] = []): RecapTask[] {
+	const previousByTitle = new Map<string, string>();
+	for (const task of previous) if (task.id) previousByTitle.set(task.title, task.id);
+	return tasks.map((task, index) => ({
+		...task,
+		id: task.id ?? previousByTitle.get(task.title) ?? previous[index]?.id ?? `task-${index + 1}`,
+	}));
+}
+
+function normalizeUsage(value: unknown): RecapUsage | undefined {
+	if (!value || typeof value !== "object") return undefined;
+	const raw = value as Record<string, unknown>;
+	const usage: RecapUsage = {};
+	for (const key of ["input", "output", "cacheRead", "cacheWrite", "reasoning", "totalTokens"] as const) {
+		const number = raw[key];
+		if (typeof number === "number" && Number.isFinite(number) && number >= 0) usage[key] = number;
+	}
+	return Object.keys(usage).length > 0 ? usage : undefined;
+}
+
+function normalizeRecapLayout(text: string): string {
+	return text.trim();
+}
+
+function wrapText(text: string, width: number): string[] {
+	const lines: string[] = [];
+	for (const rawLine of text.split(/\r?\n/)) {
+		const rawIndent = rawLine.match(/^[ \t]*/u)?.[0] ?? "";
+		const indent = rawIndent.replace(/\t/g, "    ");
+		const line = rawLine.slice(rawIndent.length).replace(/\s+/g, " ").trim();
+		if (!line) {
+			lines.push("");
+			continue;
+		}
+
+		const availableWidth = Math.max(1, width - indent.length);
+		let cur = "";
+		for (const word of line.split(" ")) {
+			const units = Array.from(word);
+			while (units.length > availableWidth) {
+				if (cur) {
+					lines.push(`${indent}${cur}`);
+					cur = "";
+				}
+				lines.push(`${indent}${units.splice(0, availableWidth).join("")}`);
+			}
+			const part = units.join("");
+			if (!part) continue;
+			if (cur && cur.length + 1 + part.length > availableWidth) {
+				lines.push(`${indent}${cur}`);
+				cur = part;
+			} else {
+				cur = cur ? `${cur} ${part}` : part;
+			}
+		}
+		if (cur) lines.push(`${indent}${cur}`);
+	}
+	return lines;
+}
+
+export function parseRecapResult(text: string, fallbackTitle?: string, fallbackTasks: RecapTask[] = []): RecapResult | undefined {
+	const normalized = text.trim();
+	if (!normalized) return undefined;
+
+	// Models may wrap JSON in a fenced block, but the payload itself stays tiny:
+	// title plus ordered task-flow nodes only.
+	const candidates = [normalized];
+	const fenced = normalized.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1]?.trim();
+	if (fenced) candidates.push(fenced);
+	const start = normalized.indexOf("{");
+	const end = normalized.lastIndexOf("}");
+	if (start >= 0 && end > start) candidates.push(normalized.slice(start, end + 1));
+
+	for (const candidate of [...new Set(candidates)]) {
+		try {
+			const value = JSON.parse(candidate) as RecapPayload;
+			const title = (typeof value.title === "string" ? normalizeTitle(value.title) : "") || normalizeTitle(fallbackTitle ?? "");
+			const tasks = normalizeTasks(value.tasks);
+			const legacyTask = normalizeTask(value.currentTask);
+			const flow = tasks.length > 0 ? tasks : legacyTask ? [legacyTask] : fallbackTasks;
+			const recap = title && flow.length > 0 ? formatTaskFlow(title, flow) : "";
+			if (recap) return { recap, title, tasks: flow };
+
+			if (typeof value.recap === "string") {
+				const parsed = parseTaskFlowText(value.recap);
+				if (parsed) return { recap: formatTaskFlow(parsed.title, parsed.tasks), title: parsed.title, tasks: parsed.tasks };
+			}
+		} catch {
+			// Try next candidate; caller reports invalid model output.
+		}
+	}
+
+	// Plain text is rejected. Accepting it would reintroduce a second, unstable
+	// display format and violate the circle/title/tree contract.
+	return undefined;
+}
+
+async function generateRecapAndTitle(
+	transcript: string,
+	ctx: ExtensionContext,
+	overrideSpec: string | undefined,
+	fallbackSpec: string | undefined,
+	signal: AbortSignal | undefined,
+	includeTitle: boolean,
+	previousRecap?: RecapResult,
+): Promise<RecapResult> {
+	const resolveModel = (spec: string | undefined): Model | undefined => {
+		if (!spec) return undefined;
+		const parsed = splitModel(spec);
+		if (!parsed) return undefined;
+		return (getModel as (provider: string, id: string) => Model | undefined)(parsed.provider, parsed.id);
+	};
+
+	const primary = resolveModel(overrideSpec) ?? ctx.model;
+	if (!primary) throw new Error("No active model is available for recap generation");
+	const fallback = resolveModel(fallbackSpec);
+	const models = fallback && fallback !== primary ? [primary, fallback] : [primary];
+	const previous = previousRecap
+		? JSON.stringify({
+			title: previousRecap.title ?? "",
+			tasks: previousRecap.tasks ?? [],
+		  }, null, 2)
+		: "(none)";
+	const prompt =
+		"你是任务流转维护器，不是总结器。你的唯一任务是维护会话中的任务流转。\n\n" +
+		"输入包含上一版任务流转和本次新增的会话片段。conversation-delta 只包含用户消息、每个用户回合最后一段可见 AI 回答和压缩摘要，不包含 thinking、工具调用或工具结果。严格按以下规则工作：\n" +
+		"- 返回严格合法的 JSON 对象，只允许字段 title、tasks。不要返回 overview、background、currentTask、decisions、constraints、blockers、nextSteps、criticalContext、next 或其他字段。\n" +
+		"- previous-recap 是基线。先原样保留其中仍有效的任务，再根据 conversation-delta 更新；不要从零重写，不要因为新增一句话删除旧任务。\n" +
+		"- tasks 按任务第一次出现的顺序排列；有几个任务就返回几个，不能为了完整而补充不存在的任务。\n" +
+		"- 同一任务的细化、修复、验证、继续处理都属于同一个任务，不要拆成多个任务；只有用户明确切换到另一个任务或项目时才新增节点。\n" +
+		"- 保留上一版 tasks[].id；没有 id 时按顺序补一个稳定 id。不要因为标题措辞变化而更换已有 id。\n" +
+		"- 每个任务只包含 id、title、status；title 是一行具体的任务流转节点，写清楚做了什么，不写背景、决定、阻塞说明或下一步清单。status 只能是 active、completed、paused、blocked。没有明确完成证据时保持 active。\n" +
+		"- 你只返回维护数据；程序会固定渲染为“○ 标题”下一行“• 任务流转：”再下一行起用“├─/└─ 序号.任务”，并追加 rpiv-todo 对齐的状态符号（active=◐、completed=✓、paused=○、blocked=✗）。不要自己返回 recap 字符串或其他排版。\n" +
+		"- 已经完成的节点保留在原位置并标记 completed；新增节点追加到末尾；当前正在处理的节点标记 active。\n" +
+		"- title 必须严格采用“具体的任务和项目：具体做的事情”格式。冒号前写具体任务和项目，冒号后写具体做的事情、目标或结果。只使用一个全角冒号。不要照抄整个工作区或项目文件夹名。\n" +
+		TITLE_LENGTH_GUIDANCE + "\n" +
+		"- 同一任务和项目的连续 Recap 保持 title 不变；只有主任务或项目确实切换才更新 title。\n" +
+		"- 不要猜测，不要把工具调用、文件路径、聊天动作本身单独变成任务；只记录会话证据明确支持的任务节点。\n" +
+		(includeTitle
+			? "- 可以根据本次新增证据更新 title，但必须仍符合上面的固定格式。\n"
+			: `- 保留上一版 title：${previousRecap?.title ?? ""}；如果上一版没有合法 title，必须从任务和项目证据生成一个合法 title。\n`) +
+		"\n<previous-recap>\n" + previous +
+		"\n</previous-recap>\n\n<conversation-delta>\n" +
+		trimText(transcript, TRANSCRIPT_CHAR_CAP) +
+		"\n</conversation-delta>";
+
+	let lastError: unknown;
+	const deadline = operationDeadline(signal);
+	for (const model of models) {
+		try {
+			const auth = await awaitWithSignal(ctx.modelRegistry.getApiKeyAndHeaders(model), deadline);
+			if (!auth?.ok) throw new Error("No API credentials are available for recap generation");
+
+			const response = await completeSimple(
+				model,
+				{
+					systemPrompt: "你是任务流转维护器。只维护上一版任务流转，不写总结，不输出额外字段。",
+					messages: [
+						{
+							role: "user",
+							content: [{ type: "text", text: prompt }],
+							timestamp: Date.now(),
+						},
+					],
+				},
+				{
+					apiKey: auth.apiKey,
+					headers: auth.headers,
+					env: auth.env,
+					signal: deadline,
+					cacheRetention: "none",
+					reasoning: currentReasoning(ctx),
+					maxTokens: 4096,
+				},
+			);
+
+			if (response.stopReason === "error" || response.stopReason === "aborted") {
+				throw new Error(response.errorMessage ?? `Model stopped with ${response.stopReason}`);
+			}
+			const text = response.content
+				.filter((c): c is { type: "text"; text: string } => c.type === "text")
+				.map((c) => c.text)
+				.join(" ");
+			const result = parseRecapResult(text, previousRecap?.title, previousRecap?.tasks);
+			if (!result) {
+				const blockTypes = response.content.map((c) => c.type ?? "unknown").join(",") || "none";
+				throw new Error(`Recap response was unusable (stopReason=${response.stopReason}, blocks=${blockTypes}, textChars=${text.length})`);
+			}
+			const usage = normalizeUsage(response.usage);
+			return usage ? { ...result, usage } : result;
+		} catch (err) {
+			lastError = err;
+		}
+	}
+
+	throw lastError instanceof Error ? lastError : new Error(String(lastError ?? "Recap generation failed"));
+}
+
+function readLatestTitle(ctx: ExtensionContext): string | undefined {
+	for (const entry of [...(ctx.sessionManager.getBranch() as Entry[])].reverse()) {
+		if (entry.type !== "custom" || entry.customType !== TITLE_ENTRY) continue;
+		const data = entry.data as { title?: unknown } | undefined;
+		return typeof data?.title === "string" && data.title.trim() ? data.title.trim() : undefined;
+	}
+	return undefined;
+}
+
+function hasManualTitleMarker(ctx: ExtensionContext): boolean {
+	return (ctx.sessionManager.getBranch() as Entry[]).some(
+		(entry) => entry.type === "custom" && entry.customType === MANUAL_TITLE_ENTRY,
+	);
+}
+
+function readLatestSavedRecap(ctx: ExtensionContext): RecapResult | undefined {
+	for (const entry of [...(ctx.sessionManager.getBranch() as Entry[])].reverse()) {
+		if (entry.type !== "custom" || entry.customType !== RECAP_ENTRY) continue;
+		const data = entry.data as SavedRecapEntry | undefined;
+		if (typeof data?.recap !== "string" || !data.recap.trim()) continue;
+		const parsed = parseTaskFlowText(data.recap);
+		const parsedTasks = normalizeTasks(data.tasks);
+		const tasks = assignTaskIds(parsedTasks.length > 0 ? parsedTasks : parsed?.tasks ?? []);
+		const savedTitle = typeof data.title === "string" ? normalizeTitle(data.title) : "";
+		const title = savedTitle || parsed?.title || "";
+		const usage = normalizeUsage(data.usage);
+		const revision = typeof data.revision === "number" && Number.isSafeInteger(data.revision) ? data.revision : undefined;
+		const parentRevision = typeof data.parentRevision === "number" && Number.isSafeInteger(data.parentRevision) ? data.parentRevision : undefined;
+		const coverageEndEntryId = typeof data.coverageEndEntryId === "string" && data.coverageEndEntryId ? data.coverageEndEntryId : undefined;
+		const recap = title && tasks.length > 0 ? formatTaskFlow(title, tasks) : data.recap.trim();
+		return {
+			recap,
+			...(title ? { title } : {}),
+			...(tasks.length ? { tasks } : {}),
+			...(typeof data.stateKey === "string" && data.stateKey ? { stateKey: data.stateKey } : {}),
+			...(typeof data.completedAt === "number" && Number.isFinite(data.completedAt) ? { completedAt: data.completedAt } : {}),
+			...(revision !== undefined ? { revision } : {}),
+			...(parentRevision !== undefined ? { parentRevision } : {}),
+			...(coverageEndEntryId ? { coverageEndEntryId } : {}),
+			...(usage ? { usage } : {}),
+		};
+	}
+	return undefined;
+}
+
+function editedRecapFields(text: string, previousTasks: RecapTask[] = []): { recap: string; title?: string; tasks?: RecapTask[] } {
+	const parsed = parseTaskFlowText(text.trim());
+	if (!parsed) return { recap: "" };
+	const tasks = assignTaskIds(parsed.tasks, previousTasks);
+	return { recap: formatTaskFlow(parsed.title, tasks), title: parsed.title, tasks };
+}
+
+/** Title-only generation from the first user turn and its final visible answer. */
+async function generateTitleFromConversation(
+	source: string,
+	ctx: ExtensionContext,
+	overrideSpec: string | undefined,
+	signal?: AbortSignal,
+): Promise<string> {
+	const model = (() => {
+		if (!overrideSpec) return ctx.model;
+		const parsed = splitModel(overrideSpec);
+		return parsed ? (getModel as (provider: string, id: string) => Model | undefined)(parsed.provider, parsed.id) : ctx.model;
+	})();
+	if (!model) throw new Error("No active model is available for title generation");
+	const deadline = operationDeadline(signal);
+	const auth = await awaitWithSignal(ctx.modelRegistry.getApiKeyAndHeaders(model), deadline);
+	if (!auth?.ok) throw new Error("No API credentials are available for title generation");
+
+	const response = await completeSimple(
+		model,
+		{
+			systemPrompt: "你是一名任务标题编辑。只返回‘具体的任务和项目：具体做的事情’格式的标题。",
+			messages: [
+				{
+					role: "user",
+					content: [
+						{
+							type: "text",
+							text:
+								"请根据下面的会话内容返回一个标题。\n\n" +
+								"Requirements:\n" +
+								TITLE_FORMAT_GUIDANCE + "\n" +
+								"- 例如：`Pi-Web Reader：修复会话任务流转`。\n" +
+								"- Match the primary language used by the user.\n" +
+								"- Return only the title as plain text, with no quotes, label, markdown, or explanation.\n\n" +
+								`会话内容（首个用户回合）：\n${trimText(source, TITLE_PROMPT_CHARS)}`,
+						},
+					],
+					timestamp: Date.now(),
+				},
+			],
+		},
+		{
+			apiKey: auth.apiKey,
+			headers: auth.headers,
+			env: auth.env,
+			signal: deadline,
+			cacheRetention: "none",
+			reasoning: currentReasoning(ctx),
+			// Auxiliary title calls need room for a short final answer even when
+			// the selected model is reasoning-capable.
+			maxTokens: 4096,
+		},
+	);
+
+	const text = response.content
+		.filter((c): c is { type: "text"; text: string } => c.type === "text")
+		.map((c) => c.text)
+		.join(" ");
+	if (response.stopReason === "error" || response.stopReason === "aborted") {
+		throw new Error(`Title model stopped with ${response.stopReason}: ${response.errorMessage ?? "unknown error"}`);
+	}
+	const title = normalizeTitle(text);
+	if (!title) {
+		const blockTypes = response.content.map((c) => c.type ?? "unknown").join(",") || "none";
+		const firstLine = text.trim().split(/\r?\n/, 1)[0] ?? "";
+		const hasSeparator = /\s*[:：]\s*/u.test(firstLine);
+		throw new Error(`Title response was unusable (stopReason=${response.stopReason}, blocks=${blockTypes}, textChars=${text.length}, hasSeparator=${hasSeparator})`);
+	}
+	return title;
+}
+
+function hasTerminalTheme(ctx: ExtensionContext): boolean {
+	const theme = ctx.ui?.theme;
+	return (
+		ctx.hasUI &&
+		typeof theme?.fg === "function" &&
+		typeof theme?.bold === "function"
+	);
+}
+
+function recapHeading(title?: string): string {
+	return "Recap";
+}
+
+/** Park recap above the editor. Static until a newer recap replaces it or session has none to restore. */
+function setRecapWidget(ctx: ExtensionContext, recap: string, title?: string): void {
+	if (!ctx.hasUI) return;
+	const body = wrapText(normalizeRecapLayout(recap), WRAP_WIDTH);
+	void safeUi(() => ctx.ui.setWidget(WIDGET_KEY, body, { placement: "aboveEditor" }));
+}
+
+async function showRecap(ctx: ExtensionContext, recap: string, title?: string, signal?: AbortSignal): Promise<string | undefined> {
+	if (!ctx.hasUI) return undefined;
+	const formattedRecap = normalizeRecapLayout(recap);
+	setRecapWidget(ctx, formattedRecap, title);
+	const heading = recapHeading(title);
+	// The editor result is the canonical user edit. The caller decides whether
+	// to append a new revision; closing/cancelling returns undefined.
+	const editorSignal = signal
+		? AbortSignal.any([signal, AbortSignal.timeout(UI_REQUEST_TIMEOUT_MS)])
+		: AbortSignal.timeout(UI_REQUEST_TIMEOUT_MS);
+	const editor = ctx.ui.editor as unknown as (
+		title: string,
+		prefill: string,
+		options?: { signal?: AbortSignal; timeout?: number },
+	) => Promise<string | undefined>;
+	const edited = await safeUi(() => awaitWithSignal(
+		editor(heading, formattedRecap, { signal: editorSignal, timeout: UI_REQUEST_TIMEOUT_MS }),
+		editorSignal,
+	));
+	return typeof edited === "string" ? edited.trim() : undefined;
+}
+
+// --- extension ---------------------------------------------------------------
+
+const PLUGIN_BUILD_TAG = "build-2026-08-30-first-title-retry-v3"; // version marker for load verification
+
+export default function (pi: ExtensionAPI) {
+	console.error(`[session-recap-title] loaded ${PLUGIN_BUILD_TAG}`);
+	pi.registerFlag("recap-disable", {
+		description: "Disable the automatic session recap",
+		type: "boolean",
+		default: false,
+	});
+	pi.registerFlag("recap-model", {
+		description: "Override the default (active) model, e.g. anthropic/claude-sonnet-4-6",
+		type: "string",
+		default: "",
+	});
+	pi.registerFlag("recap-fallback-model", {
+		description: "Use this model only if the active recap model fails, e.g. openai/gpt-5-mini",
+		type: "string",
+		default: "",
+	});
+
+	// A count-triggered recap can arrive while the first-title model call or a
+	// previous recap is still active. Keep the newest settled anchor and drain it
+	// after the in-flight request releases the lock.
+	let retryTimer: NodeJS.Timeout | undefined;
+	let firstTitleTimer: NodeJS.Timeout | undefined;
+	let retryAnchor: RecapAnchor | undefined;
+	let pendingCountAnchor: RecapAnchor | undefined;
+	let firstTitleDone = false; // one first-answer title per session
+	let firstTitleValue: string | undefined;
+	let firstTitleFailures = 0;
+	let firstTitleFailureNotified = false;
+	let manualTitleOverride = false;
+	let autoTitleValue: string | undefined;
+	// Capture the first user turn only after its final visible answer settles.
+	// Later retries reuse this immutable source instead of newer prompts.
+	let firstTitleSource: string | undefined;
+	let activeRequest: ActiveRequest | undefined;
+	let sessionGeneration = 0;
+	const getSessionIdForLog = (ctx: ExtensionContext): string => {
+		try {
+			return ctx.sessionManager.getSessionId();
+		} catch {
+			return "unknown";
+		}
+	};
+	let inputVersion = 0;
+
+	// This key is based only on recap-relevant messages. Custom entries written
+	// by this extension are deliberately excluded from buildTranscript().
+	let lastDraftedStateKey: string | undefined;
+	let latestRecap: string | undefined;
+	let activeSessionKey: string | undefined;
+	let runtimeActive = false;
+	const getSessionKey = (ctx: ExtensionContext): string =>
+		`${ctx.sessionManager.getSessionId()}:${ctx.sessionManager.getSessionFile() ?? ""}`;
+	const getCurrentSessionName = (): string | undefined => {
+		try {
+			const name = pi.getSessionName();
+			return typeof name === "string" && name.trim() ? name.trim() : undefined;
+		} catch {
+			return undefined;
+		}
+	};
+	const canApplyAutoTitle = (): boolean => {
+		const current = getCurrentSessionName();
+		if (manualTitleOverride) return false;
+		if (current && (!autoTitleValue || current !== autoTitleValue)) {
+			manualTitleOverride = true;
+			return false;
+		}
+		return true;
+	};
+	const beginRequest = (kind: RequestKind): ActiveRequest | undefined => {
+		if (activeRequest) return undefined;
+		const request: ActiveRequest = {
+			kind,
+			generation: sessionGeneration,
+			controller: new AbortController(),
+			canceled: false,
+		};
+		activeRequest = request;
+		return request;
+	};
+	const cancelActiveRequest = () => {
+		const request = activeRequest;
+		if (!request) return;
+		request.canceled = true;
+		activeRequest = undefined;
+		request.controller.abort(new Error("Recap request invalidated"));
+	};
+	const requestCanceled = (request: ActiveRequest): boolean =>
+		request.canceled || request.generation !== sessionGeneration;
+
+
+	const isDisabled = (): boolean => Boolean(pi.getFlag("recap-disable"));
+	const flagValue = (name: string): string | undefined => {
+		const value = String(pi.getFlag(name) ?? "").trim();
+		return value.length > 0 ? value : undefined;
+	};
+	const modelOverride = (): string | undefined => flagValue("recap-model");
+	const modelFallback = (): string | undefined => flagValue("recap-fallback-model");
+	const applyEditedTitle = (title: string, previousTitle?: string) => {
+		const changed = title !== previousTitle;
+		if (changed) {
+			pi.appendEntry(MANUAL_TITLE_ENTRY, { title });
+			manualTitleOverride = true;
+		}
+		if (changed || (!manualTitleOverride && canApplyAutoTitle() && getCurrentSessionName() !== title)) {
+			pi.setSessionName(title);
+			autoTitleValue = title;
+		}
+	};
+
+	const appendSavedRecap = (ctx: ExtensionContext, result: RecapResult, base?: RecapResult, replaceTasks = false): RecapResult => {
+		const revision = (base?.revision ?? 0) + 1;
+		const previousTasks = base?.tasks ?? [];
+		const tasks = assignTaskIds(replaceTasks ? result.tasks ?? [] : mergeTaskFlow(previousTasks, result.tasks ?? []), previousTasks);
+		const title = result.title ?? base?.title ?? "";
+		const recap = title && tasks.length ? formatTaskFlow(title, tasks) : result.recap;
+		const saved: RecapResult = {
+			recap,
+			...(title ? { title } : {}),
+			...(tasks.length ? { tasks } : {}),
+			...(result.usage ? { usage: result.usage } : {}),
+			...(result.stateKey ? { stateKey: result.stateKey } : {}),
+			...(result.completedAt !== undefined ? { completedAt: result.completedAt } : {}),
+			revision,
+			...(base?.revision !== undefined ? { parentRevision: base.revision } : {}),
+			...(result.coverageEndEntryId || base?.coverageEndEntryId
+				? { coverageEndEntryId: result.coverageEndEntryId ?? base?.coverageEndEntryId }
+				: {}),
+		};
+		pi.appendEntry(RECAP_ENTRY, {
+			recap: saved.recap,
+			title: saved.title ?? "",
+			tasks: saved.tasks ?? [],
+			usage: saved.usage,
+			stateKey: saved.stateKey,
+			completedAt: saved.completedAt,
+			revision: saved.revision,
+			parentRevision: saved.parentRevision,
+			coverageEndEntryId: saved.coverageEndEntryId,
+		});
+		latestRecap = saved.recap;
+		setRecapWidget(ctx, saved.recap, saved.title);
+		return saved;
+	};
+
+	const clearRetryTimer = () => {
+		if (retryTimer) {
+			clearTimeout(retryTimer);
+			retryTimer = undefined;
+		}
+		retryAnchor = undefined;
+	};
+	const clearFirstTitleTimer = () => {
+		if (firstTitleTimer) {
+			clearTimeout(firstTitleTimer);
+			firstTitleTimer = undefined;
+		}
+	};
+	const firstTitleRetryDelay = (): number =>
+		Math.min(
+			FIRST_TITLE_RETRY_BASE_DELAY_MS * 2 ** Math.max(0, firstTitleFailures - 1),
+			FIRST_TITLE_RETRY_MAX_DELAY_MS,
+		);
+	const scheduleFirstTitleRetry = (ctx: ExtensionContext, delayMs: number) => {
+		clearFirstTitleTimer();
+		if (isDisabled() || !ctx.hasUI || !runtimeActive || firstTitleDone || !isCtxLive(ctx)) return;
+		const sessionKey = getSessionKey(ctx);
+		firstTitleTimer = setTimeout(() => {
+			firstTitleTimer = undefined;
+			try {
+				if (!runtimeActive || !isCtxLive(ctx) || activeSessionKey !== sessionKey) return;
+				queueFirstTitle(ctx, ctx.sessionManager.getBranch() as Entry[]);
+			} catch {
+				// The captured context may be replaced between the liveness probe and the callback.
+			}
+		}, Math.max(0, delayMs));
+		firstTitleTimer.unref?.();
+	};
+	const invalidatePendingRecap = (scope: "input" | "lifecycle" = "input") => {
+		clearRetryTimer();
+		pendingCountAnchor = undefined;
+		inputVersion++;
+		if (scope === "lifecycle") {
+			sessionGeneration++;
+			cancelActiveRequest();
+		} else if (activeRequest?.kind === "recap" || activeRequest?.kind === "edit") {
+			cancelActiveRequest();
+		}
+	};
+	const invalidateSessionIdentity = () => {
+		invalidatePendingRecap("lifecycle");
+		clearFirstTitleTimer();
+		firstTitleSource = undefined;
+	};
+	const captureAnchor = (
+		ctx: ExtensionContext,
+		completedAt: number,
+		requireCompletedResponse: boolean,
+	): RecapAnchor | undefined => {
+		const entries = ctx.sessionManager.getBranch() as Entry[];
+		if (requireCompletedResponse) {
+			if (!getLastCompletedAssistant(entries)) return undefined;
+		} else if (!hasMeaningfulActivity(entries)) {
+			return undefined;
+		}
+		const transcript = buildTranscript(entries);
+		const sessionFile = snapshotSessionFile(ctx);
+		const conversationAnchor = getConversationAnchor(entries);
+		if (!transcript.trim() || !sessionFile || !conversationAnchor) return undefined;
+		return {
+			stateKey: recapStateKey(transcript),
+			sessionKey: getSessionKey(ctx),
+			sessionFile,
+			conversationAnchor,
+			completedAt,
+			inputVersion,
+		};
+	};
+
+	const captureEditAnchor = (ctx: ExtensionContext): RecapAnchor | undefined => {
+		const entries = ctx.sessionManager.getBranch() as Entry[];
+		const transcript = buildTranscript(entries);
+		const sessionFile = snapshotSessionFile(ctx);
+		const conversationAnchor = getConversationAnchor(entries);
+		if (!transcript.trim() || !sessionFile || !conversationAnchor) return undefined;
+		return {
+			stateKey: recapStateKey(transcript),
+			sessionKey: getSessionKey(ctx),
+			sessionFile,
+			conversationAnchor,
+			completedAt: Date.now(),
+			inputVersion,
+		};
+	};
+
+	const anchorMatchesCurrent = (ctx: ExtensionContext, anchor: RecapAnchor): boolean => {
+		if (!isCtxLive(ctx)) return false;
+		if (!runtimeActive || activeSessionKey !== anchor.sessionKey) return false;
+		if (anchor.inputVersion !== undefined && inputVersion !== anchor.inputVersion) return false;
+		if (!sessionFileIsUnchanged(ctx, anchor.sessionFile)) return false;
+		const entries = ctx.sessionManager.getBranch() as Entry[];
+		const transcript = buildTranscript(entries);
+		return (
+			Boolean(transcript.trim()) &&
+			recapStateKey(transcript) === anchor.stateKey &&
+			(!anchor.conversationAnchor || getConversationAnchor(entries) === anchor.conversationAnchor)
+		);
+	};
+
+	// Persist only threshold anchors. They let an interrupted or failed count
+	// recap resume after a session restart without restoring the removed
+	// time-based trigger.
+	const persistAnchor = (ctx: ExtensionContext, anchor: RecapAnchor) => {
+		const latest = readLatestSettledAnchor(ctx);
+		if (latest && latest.stateKey === anchor.stateKey) return;
+		pi.appendEntry(RECAP_ANCHOR_ENTRY, {
+			stateKey: anchor.stateKey,
+			sessionKey: anchor.sessionKey,
+			sessionFile: anchor.sessionFile,
+			conversationAnchor: anchor.conversationAnchor,
+			completedAt: anchor.completedAt,
+		});
+	};
+
+	const getPendingRetryAnchor = (ctx: ExtensionContext): RecapAnchor | undefined => {
+		const current = captureAnchor(
+			ctx,
+			entryTimestamp(getLastCompletedAssistant(ctx.sessionManager.getBranch() as Entry[]), Date.now()),
+			true,
+		);
+		const persisted = readLatestSettledAnchor(ctx);
+		if (
+			!persisted
+			|| persisted.sessionKey !== getSessionKey(ctx)
+			|| !sessionFileIsUnchanged(ctx, persisted.sessionFile)
+			|| !current
+			|| current.stateKey !== persisted.stateKey
+			|| current.conversationAnchor !== persisted.conversationAnchor
+		) return undefined;
+		return { ...persisted, inputVersion };
+	};
+
+	const scheduleRecapRetry = (ctx: ExtensionContext, anchor: RecapAnchor, dueAt: number) => {
+		clearRetryTimer();
+		if (isDisabled() || !ctx.hasUI || !anchorMatchesCurrent(ctx, anchor)) return;
+		retryAnchor = anchor;
+		retryTimer = setTimeout(() => {
+			retryTimer = undefined;
+			const scheduledAnchor = retryAnchor;
+			retryAnchor = undefined;
+			if (!scheduledAnchor || !anchorMatchesCurrent(ctx, scheduledAnchor)) return;
+			queueCountRecap(ctx, scheduledAnchor);
+		}, Math.max(0, dueAt - Date.now()));
+	};
+
+	const flushPendingCountRecap = (ctx: ExtensionContext) => {
+		if (activeRequest || !pendingCountAnchor) return;
+		const anchor = pendingCountAnchor;
+		pendingCountAnchor = undefined;
+		if (!anchorMatchesCurrent(ctx, anchor)) return;
+		clearRetryTimer();
+		fire(generateAndSave(ctx, { reason: "count", anchor }));
+	};
+
+	const finishRequest = (request: ActiveRequest, ctx: ExtensionContext) => {
+		if (activeRequest !== request) return;
+		activeRequest = undefined;
+		flushPendingCountRecap(ctx);
+	};
+
+	const queueCountRecap = (ctx: ExtensionContext, anchor: RecapAnchor) => {
+		if (activeRequest) {
+			pendingCountAnchor = anchor;
+			return;
+		}
+		fire(generateAndSave(ctx, { reason: "count", anchor }));
+	};
+
+	// Generate only after the first answer settles. `source` is the immutable
+	// first user turn plus its final visible answer; later prompts do not cancel
+	// this request or become title material.
+	const generateAndSaveFirstTitle = async (ctx: ExtensionContext, anchor: RecapAnchor, source: string) => {
+		if (!ctx.hasUI || !runtimeActive || firstTitleDone || !canApplyAutoTitle()) return;
+		const request = beginRequest("title");
+		if (!request) return;
+		try {
+			if (!source) return;
+			const title = await generateTitleFromConversation(source, ctx, modelOverride(), request.controller.signal);
+			if (requestCanceled(request) || !isCtxLive(ctx)) return;
+			// Empty title counts as failure so the retry budget and logs see it;
+			// a silent return left single-run sessions permanently untitled.
+			if (!title) throw new Error("Title generation returned no usable title");
+			if (getSessionKey(ctx) !== anchor.sessionKey) return;
+			// New prompts are allowed, but a branch switch or replacement of the
+			// first turn must invalidate this result.
+			if (buildFirstAnswerTitleSource(ctx.sessionManager.getBranch() as Entry[]) !== source) return;
+			if (!sessionFileIsUnchanged(ctx, anchor.sessionFile)) return;
+			if (!canApplyAutoTitle()) return;
+			pi.setSessionName(title);
+			firstTitleValue = title;
+			autoTitleValue = title;
+			// Persist the titled fact before marking done in memory: after a page
+			// refresh the session must not re-derive and overwrite its title from
+			// a later prompt (F2).
+			pi.appendEntry(TITLE_ENTRY, {
+				title,
+				promptHash: createHash("sha256").update(source).digest("hex"),
+			});
+			firstTitleDone = true;
+			await safeUi(() => ctx.ui.notify(`Session: ${title}`, "info"));
+		} catch (err) {
+			// Lifecycle cancellation is expected, not a model failure.
+			if (requestCanceled(request)) return;
+			if (isCtxLive(ctx)) {
+				firstTitleFailures++;
+				const retryDelay = firstTitleRetryDelay();
+				console.error(`[session-recap-title] first title failed: ${err instanceof Error ? err.message : String(err)} (session=${getSessionIdForLog(ctx)}, attempt=${firstTitleFailures}, retryInMs=${retryDelay})`);
+				if (firstTitleFailures >= FIRST_TITLE_FAILURE_NOTICE_AFTER && !firstTitleFailureNotified) {
+					firstTitleFailureNotified = true;
+					void safeUi(() => ctx.ui.notify("首标题生成失败，后续回答完成后会继续重试", "warning"));
+				}
+				scheduleFirstTitleRetry(ctx, retryDelay);
+			}
+		} finally {
+			finishRequest(request, ctx);
+		}
+	};
+
+	async function generateAndSave(
+		ctx: ExtensionContext,
+		opts: { reason: RecapReason; anchor?: RecapAnchor },
+	) {
+		if (!ctx.hasUI) return;
+		const automatic = opts.reason === "count";
+		if (!runtimeActive) {
+			if (!automatic) await safeUi(() => ctx.ui.notify("回顾插件尚未完成会话初始化，请先执行 /reload", "warning"));
+			return;
+		}
+		const startAnchor = opts.anchor ?? captureAnchor(ctx, Date.now(), false);
+		if (!startAnchor || !anchorMatchesCurrent(ctx, startAnchor)) {
+			if (!automatic) {
+				const noActivity = !startAnchor && !hasMeaningfulActivity(ctx.sessionManager.getBranch() as Entry[]);
+				await safeUi(() =>
+					ctx.ui.notify(noActivity ? "当前会话还没有可回顾的内容" : "当前会话内容已变化，未生成重复回顾", "info"),
+				);
+			}
+			return;
+		}
+		const entries = ctx.sessionManager.getBranch() as Entry[];
+		const previousRecap = readLatestSavedRecap(ctx);
+		const transcript = buildConversationDelta(entries, previousRecap);
+		// A session with zero effective questions since the last recap (e.g.
+		// only "继续") keeps the previous title. A first recap may still
+		// establish one when no saved title exists yet.
+		const effectiveTitle = countEffectiveQuestionsSinceRecap(entries) > 0;
+		const startStateKey = startAnchor.stateKey;
+		if (automatic && lastDraftedStateKey === startStateKey) return;
+		const priorAttempt = readLatestRecapAttempt(ctx, startStateKey);
+		if (automatic && (priorAttempt?.attempts ?? 0) >= MAX_AUTO_ATTEMPTS) return;
+		const request = beginRequest("recap");
+		if (!request) {
+			if (!automatic) await safeUi(() => ctx.ui.notify("已有回顾请求正在生成，请等待它完成", "info"));
+			return;
+		}
+
+		const showStatus = !automatic;
+		if (showStatus) {
+			await safeUi(() => {
+				const status = ctx.mode === "tui" ? ctx.ui.theme.fg("dim", "✦ drafting recap…") : "✦ drafting recap…";
+				ctx.ui.setStatus(STATUS_KEY, status);
+			});
+		}
+
+		try {
+			const result = await generateRecapAndTitle(
+				transcript,
+				ctx,
+				modelOverride(),
+				modelFallback(),
+				request.controller.signal,
+				effectiveTitle,
+				previousRecap,
+			);
+			if (requestCanceled(request) || !anchorMatchesCurrent(ctx, startAnchor)) return;
+
+			lastDraftedStateKey = startStateKey;
+			// Once first-answer title exists, later Recaps keep it. Explicit manual
+			// Recap edits are allowed to replace the displayed title.
+			const protectedTitle = manualTitleOverride ? previousRecap?.title : firstTitleValue;
+			const appliedTitle = protectedTitle ?? (effectiveTitle ? (result.title ?? previousRecap?.title) : previousRecap?.title);
+			const saved = appendSavedRecap(ctx, {
+				...result,
+				title: appliedTitle,
+				stateKey: startStateKey,
+				completedAt: startAnchor.completedAt,
+				coverageEndEntryId: startAnchor.conversationAnchor,
+			}, previousRecap);
+			clearRetryTimer();
+			const allowAutoName = canApplyAutoTitle();
+			if (saved.title && allowAutoName && sessionFileIsUnchanged(ctx, startAnchor.sessionFile)) {
+				if (getCurrentSessionName() !== saved.title) pi.setSessionName(saved.title);
+				autoTitleValue = saved.title;
+				if (!firstTitleValue) firstTitleValue = saved.title;
+			}
+			await safeUi(() => ctx.ui.notify(saved.title ? `回顾已生成：${saved.title}` : "回顾已生成", "info"));
+			if (!automatic) {
+				const edited = await showRecap(ctx, saved.recap, saved.title, request.controller.signal);
+				if (edited !== undefined && edited !== saved.recap) {
+					if (!anchorMatchesCurrent(ctx, startAnchor)) return;
+					const fields = editedRecapFields(edited, saved.tasks);
+					if (!fields.recap) {
+						await safeUi(() => ctx.ui.notify("回顾格式无效，未保存", "warning"));
+						return;
+					}
+					const editedSaved = appendSavedRecap(ctx, { ...saved, ...fields }, saved, true);
+					if (editedSaved.title) applyEditedTitle(editedSaved.title, saved.title);
+					await safeUi(() => ctx.ui.notify(editedSaved.title ? `回顾已保存：${editedSaved.title}` : "回顾已保存", "info"));
+				}
+			}
+		} catch (err) {
+			// The session may have been replaced while the model call was in
+			if (requestCanceled(request)) return;
+			if (!isCtxLive(ctx)) return;
+			const message = err instanceof Error ? err.message : String(err);
+			console.error(`[session-recap-title] failed: ${message} (session=${getSessionIdForLog(ctx)})`);
+			if (!anchorMatchesCurrent(ctx, startAnchor)) return;
+			let attempts = 0;
+			let failedAt = Date.now();
+			// Manual /recap is one-shot and must not consume the automatic retry
+			// budget for the same transcript.
+			if (automatic) {
+				const previousAttempts = readLatestRecapAttempt(ctx, startStateKey)?.attempts ?? 0;
+				attempts = previousAttempts + 1;
+				failedAt = Date.now();
+				pi.appendEntry(RECAP_ATTEMPT_ENTRY, { stateKey: startStateKey, attempts, failedAt });
+			}
+			const canRetry = automatic && attempts < MAX_AUTO_ATTEMPTS;
+			await safeUi(() =>
+				ctx.ui.notify(
+					canRetry
+						? `回顾生成失败，将在约 1 分钟后自动重试：${message.slice(0, 240)}`
+						: automatic
+							? `回顾生成失败，已停止自动重试：${message.slice(0, 240)}`
+							: `回顾生成失败：${message.slice(0, 240)}`,
+					"warning",
+				),
+			);
+			if (canRetry) scheduleRecapRetry(ctx, { ...startAnchor, inputVersion }, failedAt + RECAP_RETRY_DELAY_MS);
+		} finally {
+			const ownsRequest = activeRequest === request;
+			finishRequest(request, ctx);
+			if (ownsRequest && showStatus && runtimeActive && isCtxLive(ctx) && ctx.hasUI) {
+				void safeUi(() => ctx.ui.setStatus(STATUS_KEY, undefined));
+			}
+		}
+	}
+
+	const queueFirstTitle = (ctx: ExtensionContext, entries: Entry[]) => {
+		if (isDisabled() || !ctx.hasUI || !runtimeActive || firstTitleDone || !canApplyAutoTitle()) return;
+		const currentSource = buildFirstAnswerTitleSource(entries);
+		const source = currentSource ?? firstTitleSource;
+		if (!source) return;
+		firstTitleSource = source;
+		const sessionFile = snapshotSessionFile(ctx);
+		if (activeRequest) {
+			scheduleFirstTitleRetry(ctx, firstTitleRetryDelay());
+			return;
+		}
+		if (!sessionFile) return;
+		fire(generateAndSaveFirstTitle(ctx, {
+			stateKey: "",
+			sessionKey: getSessionKey(ctx),
+			sessionFile,
+			conversationAnchor: undefined,
+			completedAt: Date.now(),
+		}, source));
+	};
+
+	// `agent_settled` means Pi will not retry, compact, or continue this run.
+	// Use same boundary as automatic Recap, and derive title input from the
+	// first completed user turn before checking the three-question threshold.
+	pi.on("agent_settled", async (_event, ctx) => {
+		clearFirstTitleTimer();
+		if (isDisabled() || !ctx.hasUI || !runtimeActive) return;
+		const entries = ctx.sessionManager.getBranch() as Entry[];
+
+		queueFirstTitle(ctx, entries);
+
+		const anchor = captureAnchor(ctx, Date.now(), true);
+		if (!anchor) return;
+		const priorAttempt = readLatestRecapAttempt(ctx, anchor.stateKey);
+		if (lastDraftedStateKey === anchor.stateKey || (priorAttempt?.attempts ?? 0) >= MAX_AUTO_ATTEMPTS) return;
+		// Persist the count anchor before starting the request so a failed or
+		// interrupted threshold recap can resume on the next session start.
+		if (countEffectiveQuestionsSinceRecap(entries) >= RECAP_QUESTION_THRESHOLD) {
+			persistAnchor(ctx, anchor);
+			queueCountRecap(ctx, anchor);
+		}
+	});
+
+	pi.on("input", async () => invalidatePendingRecap());
+	pi.on("session_before_switch", async () => invalidateSessionIdentity());
+	pi.on("session_before_fork", async () => invalidateSessionIdentity());
+	pi.on("session_before_tree", async () => invalidateSessionIdentity());
+	pi.on("session_tree", async () => invalidateSessionIdentity());
+	pi.on("session_before_compact", async () => invalidatePendingRecap("lifecycle"));
+	pi.on("session_compact", async () => invalidatePendingRecap("lifecycle"));
+
+	pi.on("session_shutdown", async () => {
+		invalidateSessionIdentity();
+		runtimeActive = false;
+		activeSessionKey = undefined;
+	});
+
+	pi.on("session_start", async (_event, ctx) => {
+		invalidatePendingRecap("lifecycle");
+		clearFirstTitleTimer();
+		clearRetryTimer();
+		pendingCountAnchor = undefined;
+		runtimeActive = true;
+		// Rebuild the first-title fact from the session itself: a refresh must
+		// not silently reset it (F2).
+		firstTitleValue = readLatestTitle(ctx);
+		firstTitleDone = Boolean(firstTitleValue);
+		firstTitleFailures = 0;
+		firstTitleFailureNotified = false;
+		firstTitleSource = undefined;
+		inputVersion = 0;
+		activeSessionKey = getSessionKey(ctx);
+		lastDraftedStateKey = undefined;
+		const saved = readLatestSavedRecap(ctx);
+		latestRecap = saved?.recap;
+		lastDraftedStateKey = saved?.stateKey;
+		const currentName = getCurrentSessionName();
+		const knownAutoTitles = new Set([firstTitleValue, saved?.title].filter((title): title is string => Boolean(title)));
+		autoTitleValue = saved?.title ?? firstTitleValue;
+		manualTitleOverride = hasManualTitleMarker(ctx) || Boolean(currentName && !knownAutoTitles.has(currentName));
+		if (saved?.recap) setRecapWidget(ctx, saved.recap, saved.title);
+		else if (ctx.hasUI) void safeUi(() => ctx.ui.setWidget(WIDGET_KEY, undefined));
+
+		if (isDisabled() || !ctx.hasUI) return;
+		if (!firstTitleDone) {
+			firstTitleTimer = setTimeout(() => {
+				firstTitleTimer = undefined;
+				if (!runtimeActive || !isCtxLive(ctx)) return;
+				if (activeSessionKey !== getSessionKey(ctx)) return;
+				queueFirstTitle(ctx, ctx.sessionManager.getBranch() as Entry[]);
+			}, 0);
+		}
+		const anchor = getPendingRetryAnchor(ctx);
+		if (!anchor || lastDraftedStateKey === anchor.stateKey) return;
+		const entries = ctx.sessionManager.getBranch() as Entry[];
+		if (countEffectiveQuestionsSinceRecap(entries) < RECAP_QUESTION_THRESHOLD) return;
+		const priorAttempt = readLatestRecapAttempt(ctx, anchor.stateKey);
+		if ((priorAttempt?.attempts ?? 0) >= MAX_AUTO_ATTEMPTS) return;
+		const dueAt = priorAttempt?.failedAt
+			? priorAttempt.failedAt + RECAP_RETRY_DELAY_MS
+			: Date.now();
+		scheduleRecapRetry(ctx, anchor, dueAt);
+	});
+
+	const editSavedRecap = async (ctx: ExtensionContext): Promise<void> => {
+		clearRetryTimer();
+		const saved = readLatestSavedRecap(ctx);
+		if (!saved) {
+			await safeUi(() => ctx.ui.notify("No saved recap available; run /recap first", "warning"));
+			return;
+		}
+		const editAnchor = captureEditAnchor(ctx);
+		if (!editAnchor) {
+			await safeUi(() => ctx.ui.notify("当前会话内容已变化，未打开回顾编辑", "info"));
+			return;
+		}
+		const request = beginRequest("edit");
+		if (!request) {
+			await safeUi(() => ctx.ui.notify("已有回顾请求正在生成，请等待它完成", "info"));
+			return;
+		}
+		try {
+			const edited = await showRecap(ctx, saved.recap, saved.title, request.controller.signal);
+			if (requestCanceled(request) || !anchorMatchesCurrent(ctx, editAnchor)) return;
+			if (edited === undefined || edited === saved.recap) return;
+			const fields = editedRecapFields(edited, saved.tasks);
+			if (!fields.recap) {
+				await safeUi(() => ctx.ui.notify("回顾格式无效，未保存", "warning"));
+				return;
+			}
+			const next = appendSavedRecap(ctx, { ...saved, ...fields }, saved, true);
+			if (next.title) applyEditedTitle(next.title, saved.title);
+			await safeUi(() => ctx.ui.notify(next.title ? `回顾已保存：${next.title}` : "回顾已保存", "info"));
+		} finally {
+			finishRequest(request, ctx);
+		}
+	};
+
+	pi.registerCommand("recap", {
+		description: "Generate or update the cumulative recap and global session title",
+		handler: async (_args, ctx) => {
+			clearFirstTitleTimer();
+			invalidatePendingRecap();
+			await generateAndSave(ctx, { reason: "manual" });
+		},
+	});
+
+	pi.registerCommand("recap-view", {
+		description: "Show and edit the latest saved recap",
+		handler: async (_args, ctx) => {
+			clearFirstTitleTimer();
+			return editSavedRecap(ctx);
+		},
+	});
+
+}

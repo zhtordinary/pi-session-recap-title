@@ -1,0 +1,15 @@
+{
+  "name": "session-recap-title",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Combined session recap and AI Chinese session title",
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "pi": {
+    "extensions": [
+      "index.ts"
+    ]
+  }
+}
