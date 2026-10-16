@@ -1371,7 +1371,7 @@ async function showRecap(ctx: ExtensionContext, recap: string, title?: string, s
 
 // --- extension ---------------------------------------------------------------
 
-const PLUGIN_BUILD_TAG = "build-2026-09-06-direct-title-v1"; // version marker for load verification
+const PLUGIN_BUILD_TAG = "build-2026-10-16-empty-task-noop-v1"; // version marker for load verification
 
 function recapCacheSessionId(sessionId: string, model: Model, reasoning: AuxiliaryReasoning | undefined): string {
 	// Provider cache keys are limited to 64 chars; hash session identity and
