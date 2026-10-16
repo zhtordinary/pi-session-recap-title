@@ -45,6 +45,16 @@ test("editing recap keeps original coverage boundary", () => {
 	assert.equal(countEffectiveQuestionsSinceRecap(entries), 2);
 });
 
+test("empty no-task coverage marker resets the effective-question count", () => {
+	const covered = { ...assistant(), id: "a1" };
+	const entries = [
+		user("你好"),
+		covered,
+		{ type: "custom", customType: "session-recap-title:result", data: { recap: "", coverageEndEntryId: covered.id } },
+	];
+	assert.equal(countEffectiveQuestionsSinceRecap(entries), 0);
+});
+
 test("ignores empty and non-user entries", () => {
 	const entries = [user(""), user("问题一"), assistant(), assistant(), user("  ")];
 	assert.equal(countEffectiveQuestionsSinceRecap(entries), 1);

@@ -16,7 +16,7 @@ const STALE_ERR = new Error(
 );
 
 // --- mocked @earendil-works/pi-ai/compat ------------------------------
-let completeSimpleImpl: () => Promise<unknown>;
+let completeSimpleImpl: (prompt?: string) => Promise<unknown>;
 let lastPrompt = "";
 let lastRecapPrompt = "";
 let lastRecapOptions: { cacheRetention?: string; sessionId?: string } = {};
@@ -29,7 +29,7 @@ mock.module("@earendil-works/pi-ai/compat", () => ({
 		} else {
 			lastPrompt = prompt;
 		}
-		return completeSimpleImpl();
+		return completeSimpleImpl(prompt);
 	},
 	getModel: () => undefined,
 }));
@@ -585,6 +585,38 @@ test("一个有效问题即使最终回答很短也触发自动 recap", async ()
 	await pi.handlers["agent_settled"]({ type: "agent_settled" }, makeCtx(stale));
 	await new Promise((r) => setTimeout(r, 300));
 	expect(pi.appended.some((e) => e.customType === "session-recap-title:result")).toBe(true);
+	await pi.handlers["session_shutdown"]({}, makeCtx(stale));
+});
+
+test("没有可确认任务时自动 recap 静默标记覆盖点", async () => {
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "你好" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "你好！有什么我可以帮你的？随时告诉我你想处理的任务。" } },
+	];
+	completeSimpleImpl = async (prompt = "") => prompt.includes("<conversation-delta>")
+		? {
+			content: [{ type: "text", text: JSON.stringify({ title: "", tasks: [] }) }],
+			stopReason: "end",
+			usage: { input_tokens: 10, output_tokens: 5 },
+		}
+		: {
+			content: [{ type: "text", text: GOOD_TITLE }],
+			stopReason: "end",
+			usage: { input_tokens: 5, output_tokens: 8 },
+		};
+	const stale = { get: () => false };
+	const { pi } = boot(stale);
+	pi.appended.length = 0;
+	await pi.handlers["agent_settled"]({ type: "agent_settled" }, makeCtx(stale));
+	await new Promise((r) => setTimeout(r, 300));
+
+	const marker = pi.appended.find((entry) => entry.customType === "session-recap-title:result");
+	expect(marker).toBeDefined();
+	expect((marker?.data as { recap?: string }).recap).toBe("");
+	expect((marker?.data as { tasks?: unknown[] }).tasks).toEqual([]);
+	expect(pi.appended.some((entry) => entry.customType === "session-recap-title:attempt")).toBe(false);
+	expect(notifications.some((message) => message.includes("回顾生成失败"))).toBe(false);
+	expect(notifications.some((message) => message.includes("回顾已生成"))).toBe(false);
 	await pi.handlers["session_shutdown"]({}, makeCtx(stale));
 });
 
