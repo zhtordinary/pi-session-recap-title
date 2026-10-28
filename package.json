@@ -1,6 +1,6 @@
 {
   "name": "session-recap-title",
-  "version": "1.0.0",
+  "version": "1.0.1-local.1",
   "private": true,
   "description": "Combined session recap and AI Chinese session title",
   "peerDependencies": {
@@ -18,7 +18,7 @@
       "label": "Recap",
       "directory": "session-recap-title",
       "model": { "kind": "split", "provider": "provider", "model": "model", "mode": "mode", "follow": "follow", "fixed": "fixed" },
-      "thinking": { "paths": ["thinkingLevel"], "fallback": "low", "options": ["auto", "off", "minimal", "low", "medium", "high", "xhigh", "max"] }
+      "thinking": { "paths": ["thinkingLevel"], "fallback": "low", "autoBehavior": "session", "options": ["auto", "off", "minimal", "low", "medium", "high", "xhigh", "max"] }
     }
   }
 }

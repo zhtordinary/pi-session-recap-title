@@ -10,9 +10,15 @@
 import { mock, test, expect, afterEach } from "bun:test";
 import fs from "node:fs";
 
+const TEST_AGENT_DIR = "/tmp/recap-test/agent";
+const TEST_CONFIG_DIR = `${TEST_AGENT_DIR}/session-recap-title`;
+process.env.PI_CODING_AGENT_DIR = TEST_AGENT_DIR;
 fs.mkdirSync("/tmp/recap-test", { recursive: true });
+fs.mkdirSync(TEST_CONFIG_DIR, { recursive: true });
 fs.writeFileSync("/tmp/recap-test/title-flow-session.json", "");
 fs.writeFileSync("/tmp/recap-test/title-flow-session-2.json", "");
+const setThinkingLevel = (thinkingLevel: "auto" | "low") => fs.writeFileSync(`${TEST_CONFIG_DIR}/config.json`, JSON.stringify({ mode: "follow", thinkingLevel }));
+setThinkingLevel("low");
 
 const GOOD_TITLE = "侬好测试标题生成";
 const GOOD_RECAP = JSON.stringify({ title: GOOD_TITLE, tasks: [{ title: "测试任务", status: "active" }] });
@@ -71,6 +77,7 @@ afterEach(() => {
 		stopReason: "end",
 	});
 	authImpl = async () => ({ ok: true, apiKey: "k", headers: {}, env: {} });
+	setThinkingLevel("low");
 });
 
 let entries: Array<{
@@ -83,7 +90,7 @@ let entries: Array<{
 
 const sessionNames: string[] = [];
 const notifications: string[] = [];
-const TEST_MODEL = { provider: "opencode-go", id: "deepseek-v4-flash", reasoning: true, contextWindow: 128000, maxTokens: 8192 };
+const TEST_MODEL = { provider: "opencode-go", id: "deepseek-v4-flash", reasoning: true, thinkingLevelMap: { xhigh: "xhigh", max: "max" }, contextWindow: 128000, maxTokens: 8192 };
 const appendedEntries: string[] = [];
 const appendedData: Array<{ customType: string; data?: unknown }> = [];
 
@@ -142,6 +149,7 @@ test("agent_settled generates the first title from the final visible answer", as
 	appendedEntries.length = 0;
 	titleCalls = 0;
 	lastOptions = {};
+	setThinkingLevel("auto");
 	entries = [
 		{ id: "u1", type: "message", message: { role: "user", content: [{ type: "text", text: "请修复这个扩展问题" }] } },
 		{
@@ -184,6 +192,7 @@ test("agent_settled generates the first title from the final visible answer", as
 });
 
 test("automatic recap uses a stable short-cache session key for each turn", async () => {
+	setThinkingLevel("low");
 	titleCalls = 0;
 	recapCalls = 0;
 	entries = [

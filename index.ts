@@ -48,6 +48,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -93,12 +94,6 @@ type PersistRecapUsage = (kind: RecapUsageKind, model: Model, response: RecapRes
 
 const RECAP_THINKING_LEVELS: readonly RecapThinkingLevel[] = ["auto", "off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const DEFAULT_RECAP_CONFIG: RecapModelConfig = { mode: "follow", thinkingLevel: "low" };
-
-// Inherit active chat effort; pi-ai represents "off" by omitting reasoning.
-function currentReasoning(ctx: ExtensionContext): AuxiliaryReasoning | undefined {
-	const level = ctx.thinkingLevel;
-	return level === "off" ? undefined : level ?? "low";
-}
 
 type RecapReason = "manual" | "count";
 type RecapTaskStatus = "active" | "completed" | "paused" | "blocked";
@@ -307,17 +302,15 @@ function resolveRecapReasoning(
 	ctx: ExtensionContext,
 	model: Model,
 	config: RecapModelConfig,
-	strict: boolean,
 ): AuxiliaryReasoning | undefined {
-	const requested = config.thinkingLevel === "auto"
-		? currentReasoning(ctx)
-		: config.thinkingLevel === "off" ? undefined : config.thinkingLevel;
-	if (!requested) return undefined;
-	if (model.reasoning === false || model.thinkingLevelMap?.[requested] === null) {
-		if (strict) throw new Error(`Recap model ${recapModelLabel(model)} does not support thinking level ${requested}`);
-		return undefined;
+	const levels = getSupportedThinkingLevels(model);
+	const selected = config.thinkingLevel === "auto"
+		? clampThinkingLevel(model, ctx.thinkingLevel ?? "off")
+		: config.thinkingLevel;
+	if (!levels.includes(selected)) {
+		throw new Error(`Recap model ${recapModelLabel(model)} does not support thinking level ${selected}`);
 	}
-	return requested;
+	return selected === "off" ? undefined : selected;
 }
 
 function validateRecapModel(model: Model, strict: boolean): void {
@@ -347,7 +340,7 @@ function resolveRecapModel(ctx: ExtensionContext, overrideSpec?: string): RecapM
 		if (!model) throw new Error("No active model is available for recap generation");
 	}
 	validateRecapModel(model, fixed);
-	return { model, reasoning: resolveRecapReasoning(ctx, model, config, fixed), fixed };
+	return { model, reasoning: resolveRecapReasoning(ctx, model, config), fixed };
 }
 
 function resolveRecapFallback(ctx: ExtensionContext, spec: string | undefined): RecapModelSelection | undefined {
