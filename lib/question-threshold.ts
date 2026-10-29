@@ -4,9 +4,8 @@
  *
  * "Effective" means a non-empty user message that is not a pure continuation
  * ("继续", "接着做", "下一步", ...) — those carry no new task content and would
- * otherwise inflate the question count. This mirrors the Reader's
- * isContinuationPrompt filter so the activity panel count stays in sync with
- * the plugin's trigger.
+ * otherwise inflate the question count. This package alone owns the trigger
+ * rule; hosts display the persisted results instead of recounting questions.
  */
 
 export const RECAP_QUESTION_THRESHOLD = 1;
