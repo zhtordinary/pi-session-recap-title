@@ -1128,7 +1128,6 @@ async function generateRecapAndTitle(
 					cacheRetention: "short",
 					sessionId: cacheSessionId,
 					reasoning,
-					maxTokens: 4096,
 				},
 			);
 			persistUsage("recap", model, response);
@@ -1168,7 +1167,6 @@ async function generateRecapAndTitle(
 					cacheRetention: "short",
 					sessionId: cacheSessionId,
 					reasoning,
-					maxTokens: 4096,
 				},
 			);
 			persistUsage("repair", model, repairResponse);
@@ -1298,9 +1296,6 @@ async function generateTitleFromConversation(
 			signal: deadline,
 			cacheRetention: "none",
 			reasoning,
-			// Auxiliary title calls need room for a short final answer even when
-			// the selected model is reasoning-capable.
-			maxTokens: 4096,
 		},
 	);
 	persistUsage("title", model, response);
@@ -1350,6 +1345,7 @@ async function showRecap(ctx: ExtensionContext, recap: string, title?: string, s
 	const editorSignal = signal
 		? AbortSignal.any([signal, AbortSignal.timeout(UI_REQUEST_TIMEOUT_MS)])
 		: AbortSignal.timeout(UI_REQUEST_TIMEOUT_MS);
+	// SAFETY: Pi provides the optional abort/timeout editor options at runtime, while ExtensionContext omits this overload.
 	const editor = ctx.ui.editor as unknown as (
 		title: string,
 		prefill: string,
@@ -1422,7 +1418,6 @@ export default function (pi: ExtensionAPI) {
 	// This key is based only on recap-relevant messages. Custom entries written
 	// by this extension are deliberately excluded from buildTranscript().
 	let lastDraftedStateKey: string | undefined;
-	let latestRecap: string | undefined;
 	let activeSessionKey: string | undefined;
 	let runtimeActive = false;
 	const getSessionKey = (ctx: ExtensionContext): string =>
@@ -1515,7 +1510,6 @@ export default function (pi: ExtensionAPI) {
 			parentRevision: saved.parentRevision,
 			coverageEndEntryId: saved.coverageEndEntryId,
 		});
-		latestRecap = saved.recap;
 		setRecapWidget(ctx, saved.recap, saved.title);
 		return saved;
 	};
@@ -1976,7 +1970,6 @@ export default function (pi: ExtensionAPI) {
 		inputVersion = 0;
 		activeSessionKey = getSessionKey(ctx);
 		lastDraftedStateKey = undefined;
-		latestRecap = saved?.recap;
 		lastDraftedStateKey = saved?.stateKey;
 		const currentName = getCurrentSessionName();
 		const knownAutoTitles = new Set([persistedTitle, saved?.title].filter((title): title is string => Boolean(title)));

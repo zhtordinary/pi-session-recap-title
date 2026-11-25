@@ -31,7 +31,7 @@ let titleCalls = 0;
 let recapCalls = 0;
 let currentSessionName: string | undefined;
 let lastOptions: { reasoning?: string; maxTokens?: number } = {};
-let lastRecapOptions: { cacheRetention?: string; sessionId?: string; reasoning?: string } = {};
+let lastRecapOptions: { cacheRetention?: string; sessionId?: string; reasoning?: string; maxTokens?: number } = {};
 let recapSimpleImpl: () => Promise<unknown> = async () => ({
 	content: [{ type: "text", text: GOOD_RECAP }],
 	stopReason: "end",
@@ -184,7 +184,7 @@ test("agent_settled generates the first title from the final visible answer", as
 	expect(lastPrompt).not.toContain("工具结果不应进入标题素材");
 	expect(lastPrompt).toContain("Describe the user's concrete goal or the outcome, not the act of chatting.");
 	expect(lastOptions.reasoning).toBe("max");
-	expect(lastOptions.maxTokens).toBe(4096);
+	expect(lastOptions.maxTokens).toBeUndefined();
 	expect(sessionNames).toEqual([GOOD_TITLE]);
 	expect(notifications.some((n) => n.includes("Session:"))).toBe(true);
 	// F2: the titled fact is persisted, not just kept in memory.
@@ -207,6 +207,7 @@ test("automatic recap uses a stable short-cache session key for each turn", asyn
 	expect(recapCalls).toBe(1);
 	expect(lastRecapOptions.cacheRetention).toBe("short");
 	expect(lastRecapOptions.reasoning).toBe("low");
+	expect(lastRecapOptions.maxTokens).toBeUndefined();
 	expect(lastRecapOptions.sessionId).toMatch(/^recap-[0-9a-f]{58}$/);
 	const cacheSessionId = lastRecapOptions.sessionId;
 	expect(lastRecapPrompt).toContain("用户提问可能包含错别字，如发现请直接纠正");
@@ -534,6 +535,7 @@ test("repairs an invalid Recap response before consuming automatic retry", async
 	await new Promise((r) => setTimeout(r, 100));
 
 	expect(recapCalls).toBe(2);
+	expect(lastRecapOptions.maxTokens).toBeUndefined();
 	expect(appendedData.some((entry) => entry.customType === "session-recap-title:result")).toBe(true);
 	expect(appendedData.some((entry) => entry.customType === "session-recap-title:attempt")).toBe(false);
 	expect(lastRecapPrompt).toContain("<invalid-output>");
