@@ -3,6 +3,10 @@
   "version": "1.0.1-local.1",
   "private": true,
   "description": "Combined session recap and AI Chinese session title",
+  "scripts": {
+    "test": "bun test test/*.test.ts test/*.test.mjs",
+    "test:node": "node --test test/question-threshold.test.mjs test/thinking-level.test.mjs"
+  },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*"
