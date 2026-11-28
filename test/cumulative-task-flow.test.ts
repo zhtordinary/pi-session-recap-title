@@ -5,6 +5,18 @@ mock.module("@earendil-works/pi-ai/compat", () => ({
 		throw new Error("completeSimple should not run in parser tests");
 	},
 	getModel: () => undefined,
+	getApiProvider: () => undefined,
+	clampThinkingLevel: (level: string) => level,
+	cleanupSessionResources: () => {},
+	getSupportedThinkingLevels: () => [],
+	isContextOverflow: () => false,
+	isRecoverableLength: () => false,
+	isRetryableAssistantError: () => false,
+	modelsAreEqual: () => false,
+	resetApiProviders: () => {},
+	stream: () => ({ result: async () => ({}) }),
+	streamSimple: () => ({ result: async () => ({}) }),
+	setBedrockProviderModule: () => {},
 }));
 
 const { assignTaskIds, formatTaskFlow, mergeTaskFlow, parseRecapResult } = await import("../index.ts");

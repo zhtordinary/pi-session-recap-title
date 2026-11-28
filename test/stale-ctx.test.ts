@@ -32,6 +32,18 @@ mock.module("@earendil-works/pi-ai/compat", () => ({
 		return completeSimpleImpl(prompt);
 	},
 	getModel: () => undefined,
+	getApiProvider: () => undefined,
+	clampThinkingLevel: (level: string) => level,
+	cleanupSessionResources: () => {},
+	getSupportedThinkingLevels: () => [],
+	isContextOverflow: () => false,
+	isRecoverableLength: () => false,
+	isRetryableAssistantError: () => false,
+	modelsAreEqual: () => false,
+	resetApiProviders: () => {},
+	stream: () => ({ result: async () => ({}) }),
+	streamSimple: () => ({ result: async () => ({}) }),
+	setBedrockProviderModule: () => {},
 }));
 
 const { default: factory, parseRecapResult } = await import("../index.ts");

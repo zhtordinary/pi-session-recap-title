@@ -4,7 +4,7 @@
   "private": true,
   "description": "Combined session recap and AI Chinese session title",
   "scripts": {
-    "test": "bun test test/*.test.ts test/*.test.mjs",
+    "test": "for file in test/*.test.ts test/*.test.mjs; do bun test \"$file\" || exit 1; done",
     "test:node": "node --test test/question-threshold.test.mjs test/thinking-level.test.mjs"
   },
   "peerDependencies": {
