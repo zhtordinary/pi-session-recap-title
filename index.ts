@@ -82,11 +82,13 @@ type Model = Parameters<typeof completeSimple>[0];
 type AuxiliaryReasoning = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 type RecapThinkingLevel = "auto" | "off" | AuxiliaryReasoning;
 type RecapModelMode = "follow" | "fixed";
+type ResponseSpeed = "default" | "standard" | "fast" | "ultrafast";
 type RecapModelConfig = {
 	mode: RecapModelMode;
 	provider?: string;
 	model?: string;
 	thinkingLevel: RecapThinkingLevel;
+	responseSpeed?: ResponseSpeed;
 };
 type RecapUsageKind = "recap" | "repair" | "title";
 type RecapResponse = { provider?: string; model?: string; responseModel?: string; usage?: unknown };
@@ -280,6 +282,7 @@ function readRecapModelConfig(): RecapModelConfig {
 		return {
 			mode,
 			thinkingLevel,
+			...(value.responseSpeed === "fast" || value.responseSpeed === "ultrafast" || value.responseSpeed === "standard" ? { responseSpeed: value.responseSpeed } : {}),
 			...(typeof value.provider === "string" ? { provider: value.provider.trim() } : {}),
 			...(typeof value.model === "string" ? { model: value.model.trim() } : {}),
 		};
@@ -291,6 +294,7 @@ function readRecapModelConfig(): RecapModelConfig {
 type RecapModelSelection = {
 	model: Model;
 	reasoning: AuxiliaryReasoning | undefined;
+	responseSpeed?: ResponseSpeed;
 	fixed: boolean;
 };
 
@@ -340,7 +344,26 @@ function resolveRecapModel(ctx: ExtensionContext, overrideSpec?: string): RecapM
 		if (!model) throw new Error("No active model is available for recap generation");
 	}
 	validateRecapModel(model, fixed);
-	return { model, reasoning: resolveRecapReasoning(ctx, model, config), fixed };
+	return { model, reasoning: resolveRecapReasoning(ctx, model, config), responseSpeed: config.responseSpeed, fixed };
+}
+
+function responseSpeedPayload(pi: ExtensionAPI, selection: RecapModelSelection) {
+	return (input: unknown, model = selection.model) => {
+		if (!input || typeof input !== "object" || Array.isArray(input) || !pi.events) return undefined;
+		const payload = input as Record<string, unknown>;
+		if (payload.model !== model.id) return undefined;
+		const request = {
+			mode: selection.responseSpeed ?? "default", provider: model.provider, modelId: model.id,
+			api: model.api, modelTier: model.samplingParams?.service_tier, serviceTier: payload.service_tier,
+			tierOverride: undefined as string | null | undefined,
+		};
+		pi.events.emit("pi-web:response-speed-tier:v1", request);
+		if (request.tierOverride === undefined) return undefined;
+		const next = { ...payload };
+		if (request.tierOverride === null) delete next.service_tier;
+		else next.service_tier = request.tierOverride;
+		return next;
+	};
 }
 
 function resolveRecapFallback(ctx: ExtensionContext, spec: string | undefined): RecapModelSelection | undefined {
@@ -1085,6 +1108,7 @@ function buildRecapRepairPrompt(originalPrompt: string, invalidText: string): st
 }
 
 async function generateRecapAndTitle(
+	pi: ExtensionAPI,
 	transcript: string,
 	ctx: ExtensionContext,
 	overrideSpec: string | undefined,
@@ -1127,7 +1151,7 @@ async function generateRecapAndTitle(
 					signal: deadline,
 					cacheRetention: "short",
 					sessionId: cacheSessionId,
-					reasoning,
+					reasoning, onPayload: responseSpeedPayload(pi, selection),
 				},
 			);
 			persistUsage("recap", model, response);
@@ -1166,7 +1190,7 @@ async function generateRecapAndTitle(
 					signal: deadline,
 					cacheRetention: "short",
 					sessionId: cacheSessionId,
-					reasoning,
+					reasoning, onPayload: responseSpeedPayload(pi, selection),
 				},
 			);
 			persistUsage("repair", model, repairResponse);
@@ -1254,6 +1278,7 @@ function editedRecapFields(text: string, previousTasks: RecapTask[] = []): { rec
 
 /** Title-only generation from the first completed effective user turn and its final visible answer. */
 async function generateTitleFromConversation(
+	pi: ExtensionAPI,
 	source: string,
 	ctx: ExtensionContext,
 	overrideSpec: string | undefined,
@@ -1295,7 +1320,7 @@ async function generateTitleFromConversation(
 			env: auth.env,
 			signal: deadline,
 			cacheRetention: "none",
-			reasoning,
+			reasoning, onPayload: responseSpeedPayload(pi, selection),
 		},
 	);
 	persistUsage("title", model, response);
@@ -1703,6 +1728,7 @@ export default function (pi: ExtensionAPI) {
 		try {
 			if (!source) return;
 			const title = await generateTitleFromConversation(
+				pi,
 				source,
 				ctx,
 				modelOverride(),
@@ -1792,6 +1818,7 @@ export default function (pi: ExtensionAPI) {
 
 		try {
 			const result = await generateRecapAndTitle(
+				pi,
 				transcript,
 				ctx,
 				modelOverride(),

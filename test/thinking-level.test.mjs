@@ -14,15 +14,19 @@ const configPath = join(root, "session-recap-title", "config.json");
 const sessionFile = join(root, "session.json");
 writeFileSync(sessionFile, "");
 const { default: factory } = await createJiti(import.meta.url, { tsconfigPaths: true }).import("../index.ts");
-const calls = [];
-const stream = (_model, _context, options) => {
+const calls = [], bodies = [];
+const stream = (model, _context, options) => {
   calls.push(options.reasoning);
-  return { result: async () => ({ content: [{ type: "text", text: JSON.stringify({ title: "验证模型推理强度配置", tasks: [{ title: "验证推理等级", status: "active" }] }) }], stopReason: "end" }) };
+  return { result: async () => {
+    const payload = { model: model.id, service_tier: "priority" };
+    bodies.push(await options.onPayload(payload, model) ?? payload);
+    return { content: [{ type: "text", text: JSON.stringify({ title: "验证模型推理强度配置", tasks: [{ title: "验证推理等级", status: "active" }] }) }], stopReason: "end" };
+  } };
 };
 registerApiProvider({ api: "recap-test-api", stream, streamSimple: stream }, "recap-thinking-test");
 
-async function invoke(thinkingLevel, thinkingLevelMap = { xhigh: "xhigh", max: "max" }) {
-  writeFileSync(configPath, JSON.stringify({ mode: "follow", thinkingLevel }));
+async function invoke(thinkingLevel, thinkingLevelMap = { xhigh: "xhigh", max: "max" }, responseSpeed) {
+  writeFileSync(configPath, JSON.stringify({ mode: "follow", thinkingLevel, responseSpeed }));
   const handlers = {}, commands = {}, notifications = [];
   const entries = [
     { id: "u1", type: "message", message: { role: "user", content: "请完成任务" } },
@@ -32,6 +36,11 @@ async function invoke(thinkingLevel, thinkingLevelMap = { xhigh: "xhigh", max: "
     registerFlag() {}, registerCommand(name, value) { commands[name] = value.handler; },
     on(name, handler) { handlers[name] = handler; }, getFlag() {}, getSessionName: () => "手动标题",
     setSessionName() {}, appendEntry(customType, data) { entries.push({ type: "custom", customType, data }); },
+    events: { emit(channel, event) {
+      if (channel !== "pi-web:response-speed-tier:v1") return;
+      assert.deepEqual([event.provider, event.modelId], ["recap-test", "fixture"]);
+      event.tierOverride = event.mode === "ultrafast" ? "ultrafast" : event.mode === "standard" ? null : undefined;
+    } },
   };
   const model = { provider: "recap-test", id: "fixture", api: "recap-test-api", reasoning: true, thinkingLevelMap, contextWindow: 128000, maxTokens: 8192 };
   const ctx = {
@@ -54,6 +63,9 @@ test("Recap passes supported levels and its session-following auto to the actual
     const notices = await invoke("max", { xhigh: "xhigh", max: null });
     assert.equal(calls.length, 4);
     assert.match(notices.join(" "), /does not support thinking level max/i);
+    await invoke("off", undefined, "ultrafast");
+    await invoke("off", undefined, "standard");
+    assert.deepEqual(bodies.slice(-2), [{ model: "fixture", service_tier: "ultrafast" }, { model: "fixture" }]);
   } finally {
     unregisterApiProviders("recap-thinking-test");
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
