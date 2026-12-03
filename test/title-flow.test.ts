@@ -30,6 +30,7 @@ let lastRecapPrompt = "";
 let titleCalls = 0;
 let recapCalls = 0;
 let currentSessionName: string | undefined;
+let fallbackSpec: string | undefined;
 let lastOptions: { reasoning?: string; maxTokens?: number } = {};
 let lastRecapOptions: { cacheRetention?: string; sessionId?: string; reasoning?: string; maxTokens?: number } = {};
 let recapSimpleImpl: () => Promise<unknown> = async () => ({
@@ -80,6 +81,7 @@ afterEach(() => {
 	currentSessionId = "session-1";
 	currentSessionFile = SESSION_FILE;
 	currentSessionName = undefined;
+	fallbackSpec = undefined;
 	appendedData.length = 0;
 	recapCalls = 0;
 	lastRecapOptions = {};
@@ -103,13 +105,23 @@ let entries: Array<{
 const sessionNames: string[] = [];
 const notifications: string[] = [];
 const TEST_MODEL = { provider: "opencode-go", id: "deepseek-v4-flash", reasoning: true, thinkingLevelMap: { xhigh: "xhigh", max: "max" }, contextWindow: 128000, maxTokens: 8192 };
+const FALLBACK_MODEL = { ...TEST_MODEL, provider: "fixture-backup", id: "fixture-recap" };
 const appendedEntries: string[] = [];
 const appendedData: Array<{ customType: string; data?: unknown }> = [];
 
 function boot() {
 	const handlers: Record<string, (event: unknown, ctx: unknown) => Promise<void> | void> = {};
 	const commands: Record<string, (args: string, ctx: unknown) => Promise<void>> = {};
+	const listeners: Record<string, Array<(event: unknown) => void>> = {};
+	const events = {
+		on: (name: string, fn: (event: unknown) => void) => {
+			(listeners[name] ??= []).push(fn);
+			return () => { listeners[name] = listeners[name].filter((candidate) => candidate !== fn); };
+		},
+		emit: (name: string, event: unknown) => { for (const fn of listeners[name] ?? []) fn(event); },
+	};
 	const pi = {
+		events,
 		registerFlag: () => {},
 		registerCommand: (name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> }) => {
 			commands[name] = def.handler;
@@ -117,7 +129,7 @@ function boot() {
 		on: (ev: string, fn: (event: unknown, ctx: unknown) => Promise<void> | void) => {
 			handlers[ev] = fn;
 		},
-		getFlag: () => undefined,
+		getFlag: (name: string) => name === "recap-fallback-model" ? fallbackSpec : undefined,
 		getSessionName: () => currentSessionName,
 		setSessionName: (name: string) => {
 			if (currentSessionName === name) return;
@@ -130,7 +142,7 @@ function boot() {
 			entries.push({ id: `generated-${entries.length}`, type: "custom", customType, data });
 		},
 	};
-	factory(pi);
+	factory(pi as unknown as Parameters<typeof factory>[0]);
 	const ctx = {
 		hasUI: true,
 		mode: "rpc",
@@ -142,7 +154,8 @@ function boot() {
 			getBranch: () => entries,
 		},
 		modelRegistry: {
-			find: (provider: string, id: string) => provider === TEST_MODEL.provider && id === TEST_MODEL.id ? TEST_MODEL : undefined,
+			find: (provider: string, id: string) => provider === TEST_MODEL.provider && id === TEST_MODEL.id ? TEST_MODEL
+				: provider === FALLBACK_MODEL.provider && id === FALLBACK_MODEL.id ? FALLBACK_MODEL : undefined,
 			getApiKeyAndHeaders: () => authImpl(),
 		},
 		ui: {
@@ -152,8 +165,136 @@ function boot() {
 			theme: { fg: (s: string) => s, bold: (s: string) => s },
 		},
 	};
-	return { handlers, commands, ctx };
+	return { handlers, commands, ctx, events };
 }
+
+function archiveBarrier(events: { emit: (name: string, value: unknown) => void }, action = "prepare") {
+	const request: { version: number; action: string; operationId: string; sessionId: string; replies: Array<{ status: string; kind?: string; workId?: string; reason?: string }> } = {
+		version: 1, action, operationId: "archive-1", sessionId: currentSessionId, replies: [],
+	};
+	events.emit("pi-web:archive-barrier:v1", request);
+	expect(request.replies).toHaveLength(1);
+	return request.replies[0];
+}
+
+test("archive waits for both an active title and its queued recap", async () => {
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "请修复问题" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "问题已修复并且完成了全部验证。" } },
+	];
+	titleCalls = 0;
+	let finishTitle!: (value: unknown) => void;
+	let finishRecap!: (value: unknown) => void;
+	completeSimpleImpl = () => new Promise((resolve) => { finishTitle = resolve; });
+	recapSimpleImpl = () => new Promise((resolve) => { finishRecap = resolve; });
+	const { handlers, ctx, events } = boot();
+	await handlers.session_start({}, ctx);
+	await handlers.agent_settled({}, ctx);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	const first = archiveBarrier(events);
+	expect(first.status).toBe("busy");
+	expect(first.kind).toBe("title");
+	expect(first.workId).toBeTruthy();
+	finishTitle({ content: [{ type: "text", text: GOOD_TITLE }], stopReason: "end" });
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	const second = archiveBarrier(events);
+	expect(second.status).toBe("busy");
+	expect(second.kind).toBe("recap");
+	expect(second.workId).not.toBe(first.workId);
+	finishRecap({ content: [{ type: "text", text: GOOD_RECAP }], stopReason: "end" });
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	expect(archiveBarrier(events).status).toBe("ready");
+	expect(appendedData.some((entry) => entry.customType === "session-recap-title:title")).toBe(true);
+	expect(appendedData.some((entry) => entry.customType === "session-recap-title:result")).toBe(true);
+	await handlers.session_shutdown({}, ctx);
+});
+
+test("a pending archive prevents background restart until explicitly released", async () => {
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "请修复问题" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "问题已修复并且完成了全部验证。" } },
+	];
+	titleCalls = 0;
+	completeSimpleImpl = async () => ({ content: [{ type: "text", text: GOOD_TITLE }], stopReason: "end" });
+	const { handlers, ctx, events } = boot();
+	expect(archiveBarrier(events).status).toBe("ready");
+	await handlers.session_start({}, ctx);
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	expect(titleCalls).toBe(0);
+	expect(recapCalls).toBe(0);
+	expect(archiveBarrier(events, "release").status).toBe("ready");
+	await handlers.agent_settled({}, ctx);
+	await new Promise((resolve) => setTimeout(resolve, 30));
+	expect(titleCalls).toBe(1);
+	expect(recapCalls).toBe(1);
+	await handlers.session_shutdown({}, ctx);
+});
+
+test("a failed in-flight paid request stays blocked instead of retrying during archive", async () => {
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "请修复问题" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "问题已修复并且完成了全部验证。" } },
+	];
+	titleCalls = 0;
+	let failTitle!: (error: Error) => void;
+	completeSimpleImpl = () => new Promise((_resolve, reject) => { failTitle = reject; });
+	const { handlers, ctx, events } = boot();
+	await handlers.session_start({}, ctx);
+	await handlers.agent_settled({}, ctx);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	expect(archiveBarrier(events).status).toBe("busy");
+	failTitle(new Error("unknown provider outcome"));
+	await new Promise((resolve) => setTimeout(resolve, 30));
+	const stopped = archiveBarrier(events);
+	expect(stopped.status).toBe("blocked");
+	expect(stopped.reason).toBe("background_request_result_unknown");
+	expect(titleCalls).toBe(1);
+	expect(recapCalls).toBe(0);
+	await handlers.session_shutdown({}, ctx);
+});
+
+test("an in-flight recap cannot be released or retried with an unknown outcome", async () => {
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "请修复问题" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "问题已修复并且完成了全部验证。" } },
+	];
+	currentSessionName = "手动标题";
+	fallbackSpec = `${FALLBACK_MODEL.provider}/${FALLBACK_MODEL.id}`;
+	let failRecap!: (error: Error) => void;
+	recapSimpleImpl = () => new Promise((_resolve, reject) => { failRecap = reject; });
+	const { handlers, ctx, events } = boot();
+	await handlers.session_start({}, ctx);
+	await handlers.agent_settled({}, ctx);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	expect(archiveBarrier(events).kind).toBe("recap");
+	expect(archiveBarrier(events, "release").reason).toBe("background_request_running");
+	failRecap(new Error("unknown provider outcome"));
+	await new Promise((resolve) => setTimeout(resolve, 30));
+	expect(archiveBarrier(events).status).toBe("blocked");
+	expect(recapCalls).toBe(1);
+	await handlers.session_shutdown({}, ctx);
+});
+
+test("an error response with uncertain billing does not trigger the fallback", async () => {
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "请修复问题" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "问题已修复并且完成了全部验证。" } },
+	];
+	currentSessionName = "手动标题";
+	fallbackSpec = `${FALLBACK_MODEL.provider}/${FALLBACK_MODEL.id}`;
+	let finishRecap!: (value: unknown) => void;
+	recapSimpleImpl = () => new Promise((resolve) => { finishRecap = resolve; });
+	const { handlers, ctx, events } = boot();
+	await handlers.session_start({}, ctx);
+	await handlers.agent_settled({}, ctx);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	expect(archiveBarrier(events).kind).toBe("recap");
+	finishRecap({ content: [], stopReason: "error", errorMessage: "connection lost" });
+	await new Promise((resolve) => setTimeout(resolve, 30));
+	expect(archiveBarrier(events).status).toBe("blocked");
+	expect(recapCalls).toBe(1);
+	await handlers.session_shutdown({}, ctx);
+});
 
 test("agent_settled generates the first title from the final visible answer", async () => {
 	sessionNames.length = 0;
