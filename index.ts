@@ -45,8 +45,8 @@
  *   /recap-view                Show and edit the latest saved recap
  */
 
-import { readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
@@ -166,10 +166,13 @@ type SessionFileSnapshot = {
 
 type RequestKind = "title" | "recap" | "edit";
 type ActiveRequest = {
+	id: string;
 	kind: RequestKind;
 	generation: number;
 	controller: AbortController;
 	canceled: boolean;
+	completed: boolean;
+	archiveProtected: boolean;
 };
 const WIDGET_KEY = "Recap";
 const RECAP_ENTRY = "session-recap-title:result";
@@ -1117,6 +1120,7 @@ async function generateRecapAndTitle(
 	sessionId: string,
 	previousRecap: RecapResult | undefined,
 	persistUsage: PersistRecapUsage,
+	archiveProtected: () => boolean,
 ): Promise<RecapResult | undefined> {
 	const primary = resolveRecapModel(ctx, overrideSpec);
 	const fallback = resolveRecapFallback(ctx, fallbackSpec);
@@ -1128,10 +1132,12 @@ async function generateRecapAndTitle(
 	for (const selection of models) {
 		const { model, reasoning } = selection;
 		const cacheSessionId = recapCacheSessionId(sessionId, model, reasoning);
+		let awaitingProvider = false;
 		try {
 			const auth = await awaitWithSignal(ctx.modelRegistry.getApiKeyAndHeaders(model), deadline);
 			if (!auth?.ok) throw new Error(`No API credentials are available for Recap model ${recapModelLabel(model)}`);
 
+			awaitingProvider = true;
 			const response = await completeSimple(
 				model,
 				{
@@ -1154,9 +1160,11 @@ async function generateRecapAndTitle(
 					reasoning, onPayload: responseSpeedPayload(pi, selection),
 				},
 			);
+			awaitingProvider = false;
 			persistUsage("recap", model, response);
 
 			if (response.stopReason === "error" || response.stopReason === "aborted") {
+				awaitingProvider = true;
 				throw new Error(response.errorMessage ?? `Model stopped with ${response.stopReason}`);
 			}
 			const text = response.content
@@ -1171,6 +1179,7 @@ async function generateRecapAndTitle(
 			if (parsed.noTask) return undefined;
 
 			// ponytail: one bounded repair pass; provider-side structured output can replace it when available.
+			awaitingProvider = true;
 			const repairResponse = await completeSimple(
 				model,
 				{
@@ -1193,8 +1202,10 @@ async function generateRecapAndTitle(
 					reasoning, onPayload: responseSpeedPayload(pi, selection),
 				},
 			);
+			awaitingProvider = false;
 			persistUsage("repair", model, repairResponse);
 			if (repairResponse.stopReason === "error" || repairResponse.stopReason === "aborted") {
+				awaitingProvider = true;
 				throw new Error(repairResponse.errorMessage ?? `Recap repair stopped with ${repairResponse.stopReason}`);
 			}
 			const repairedText = repairResponse.content
@@ -1214,6 +1225,7 @@ async function generateRecapAndTitle(
 				`Recap response was unusable (initialReason=${parsed.reason}, repairReason=${repaired.reason}, initialStopReason=${response.stopReason}, repairStopReason=${repairResponse.stopReason}, initialBlocks=${initialBlocks}, repairBlocks=${repairBlocks}, initialTextChars=${text.length}, repairTextChars=${repairedText.length})`,
 			);
 		} catch (err) {
+			if (awaitingProvider && archiveProtected()) throw err;
 			lastError = err;
 		}
 	}
@@ -1340,21 +1352,12 @@ async function generateTitleFromConversation(
 	return title;
 }
 
-function hasTerminalTheme(ctx: ExtensionContext): boolean {
-	const theme = ctx.ui?.theme;
-	return (
-		ctx.hasUI &&
-		typeof theme?.fg === "function" &&
-		typeof theme?.bold === "function"
-	);
-}
-
-function recapHeading(title?: string): string {
+function recapHeading(_title?: string): string {
 	return "Recap";
 }
 
 /** Park recap above the editor. Static until a newer recap replaces it or session has none to restore. */
-function setRecapWidget(ctx: ExtensionContext, recap: string, title?: string): void {
+function setRecapWidget(ctx: ExtensionContext, recap: string, _title?: string): void {
 	if (!ctx.hasUI) return;
 	const body = wrapText(normalizeRecapLayout(recap), WRAP_WIDTH);
 	void safeUi(() => ctx.ui.setWidget(WIDGET_KEY, body, { placement: "aboveEditor" }));
@@ -1384,6 +1387,77 @@ async function showRecap(ctx: ExtensionContext, recap: string, title?: string, s
 }
 
 // --- extension ---------------------------------------------------------------
+
+export const ARCHIVE_GUARD_PROTOCOL = "session-recap-title:archive-guard:v1";
+
+/** Fail closed when Reader has an unresolved archive for this session family. */
+export function isSessionArchivePending(ctx: ExtensionContext): boolean {
+	const agentDir = getAgentDir();
+	const root = process.env.PI_WEB_CONTROL_RECEIPT_ROOT?.trim() || join(agentDir, "session-control-receipts");
+	const database = join(root, "receipts.sqlite");
+	const marker = join(root, "receipts.json");
+	if (!existsSync(database)) {
+		if (!existsSync(marker)) return false;
+		try {
+			if (statSync(marker).size > 512) return false;
+			const value = JSON.parse(readFileSync(marker, "utf8")) as { schemaVersion?: unknown; storage?: unknown };
+			return value.schemaVersion === 2 && value.storage === "receipts.sqlite";
+		} catch { return true; }
+	}
+	try {
+		const sqlite = process.getBuiltinModule?.("node:sqlite") as typeof import("node:sqlite") | undefined;
+		if (!sqlite) return true;
+		const db = new sqlite.DatabaseSync(database, { readOnly: true });
+		let pendingIds: Set<string>;
+		try {
+			if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='archive_intents'").get()) return false;
+			const rows = db.prepare("SELECT session_id FROM archive_intents WHERE phase IN ('waiting','moving','verifying','blocked')").all() as Array<{ session_id: unknown }>;
+			if (rows.some((row) => typeof row.session_id !== "string" || !row.session_id)) return true;
+			pendingIds = new Set(rows.map((row) => row.session_id as string));
+		} finally { db.close(); }
+		if (!pendingIds.size) return false;
+		const ids = new Set([ctx.sessionManager.getSessionId()]);
+		const addSideParent = (entry: { type?: unknown; customType?: unknown; data?: unknown }) => {
+			if (entry.type !== "custom" || entry.customType !== "pi-web:side" || !entry.data || typeof entry.data !== "object") return;
+			const data = entry.data as { version?: unknown; parentSessionId?: unknown };
+			if (data.version === 1 && typeof data.parentSessionId === "string") ids.add(data.parentSessionId);
+		};
+		for (const entry of ctx.sessionManager.getBranch() as Entry[]) addSideParent(entry);
+		let parent = ctx.sessionManager.getHeader?.()?.parentSession;
+		let currentFile = ctx.sessionManager.getSessionFile();
+		const seen = new Set<string>();
+		const roots = [join(agentDir, "sessions"), join(agentDir, "archived_sessions")]
+			.filter((path) => existsSync(path)).map((path) => realpathSync(path));
+		while (parent && currentFile) {
+			const parentPath = resolve(parent);
+			const child = relative(parentPath.replace(/\.jsonl$/, ""), resolve(currentFile));
+			if (!child || child === ".." || child.startsWith(`..${sep}`) || isAbsolute(child)) break;
+			const path = realpathSync(parentPath);
+			if (seen.has(path) || seen.size >= 64 || !path.endsWith(".jsonl") || !roots.some((rootPath) => {
+				const rel = relative(rootPath, path);
+				return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+			})) return true;
+			seen.add(path);
+			const fd = openSync(path, "r");
+			let text: string;
+			try {
+				const buffer = Buffer.allocUnsafe(64 * 1024);
+				text = buffer.toString("utf8", 0, readSync(fd, buffer, 0, buffer.length, 0));
+			} finally { closeSync(fd); }
+			const lines = text.split("\n").slice(0, 4);
+			const header = JSON.parse(lines[0]) as { type?: unknown; id?: unknown; parentSession?: unknown };
+			if (header.type !== "session" || typeof header.id !== "string") return true;
+			ids.add(header.id);
+			for (const line of lines.slice(1)) {
+				if (!line.trim()) continue;
+				try { addSideParent(JSON.parse(line)); } catch { /* incomplete entry is not a parent identity */ }
+			}
+			currentFile = path;
+			parent = typeof header.parentSession === "string" ? resolve(header.parentSession) : undefined;
+		}
+		return [...ids].some((id) => pendingIds.has(id));
+	} catch { return true; }
+}
 
 const PLUGIN_BUILD_TAG = "build-2026-10-16-empty-task-noop-v1"; // version marker for load verification
 
@@ -1430,6 +1504,10 @@ export default function (pi: ExtensionAPI) {
 	// prompts.
 	let firstTitleSource: string | undefined;
 	let activeRequest: ActiveRequest | undefined;
+	let archiveOperationId: string | undefined;
+	let archiveSessionId: string | undefined;
+	let archiveIssue: string | undefined;
+	let archiveContext: ExtensionContext | undefined;
 	let sessionGeneration = 0;
 	const getSessionIdForLog = (ctx: ExtensionContext): string => {
 		try {
@@ -1467,10 +1545,13 @@ export default function (pi: ExtensionAPI) {
 	const beginRequest = (kind: RequestKind): ActiveRequest | undefined => {
 		if (activeRequest) return undefined;
 		const request: ActiveRequest = {
+			id: randomUUID(),
 			kind,
 			generation: sessionGeneration,
 			controller: new AbortController(),
 			canceled: false,
+			completed: false,
+			archiveProtected: Boolean(archiveOperationId),
 		};
 		activeRequest = request;
 		return request;
@@ -1479,6 +1560,7 @@ export default function (pi: ExtensionAPI) {
 		const request = activeRequest;
 		if (!request) return;
 		request.canceled = true;
+		if (archiveOperationId) archiveIssue = "background_request_interrupted";
 		activeRequest = undefined;
 		request.controller.abort(new Error("Recap request invalidated"));
 	};
@@ -1559,6 +1641,7 @@ export default function (pi: ExtensionAPI) {
 		);
 	const scheduleFirstTitleRetry = (ctx: ExtensionContext, delayMs: number) => {
 		clearFirstTitleTimer();
+		if (archiveOperationId) { archiveIssue = "background_retry_requires_confirmation"; return; }
 		if (isDisabled() || !ctx.hasUI || !runtimeActive || firstTitleDone || !isCtxLive(ctx)) return;
 		let sessionKey: string;
 		try {
@@ -1683,6 +1766,7 @@ export default function (pi: ExtensionAPI) {
 
 	const scheduleRecapRetry = (ctx: ExtensionContext, anchor: RecapAnchor, dueAt: number) => {
 		clearRetryTimer();
+		if (archiveOperationId) { archiveIssue = "background_retry_requires_confirmation"; return; }
 		if (isDisabled() || !ctx.hasUI || !anchorMatchesCurrent(ctx, anchor)) return;
 		retryAnchor = anchor;
 		retryTimer = setTimeout(() => {
@@ -1705,8 +1789,9 @@ export default function (pi: ExtensionAPI) {
 
 	const finishRequest = (request: ActiveRequest, ctx: ExtensionContext) => {
 		if (activeRequest !== request) return;
+		if (archiveOperationId && !request.completed) archiveIssue = "background_request_result_unknown";
 		activeRequest = undefined;
-		flushPendingCountRecap(ctx);
+		if (!archiveIssue) flushPendingCountRecap(ctx);
 	};
 
 	const queueCountRecap = (ctx: ExtensionContext, anchor: RecapAnchor) => {
@@ -1756,6 +1841,7 @@ export default function (pi: ExtensionAPI) {
 			});
 			firstTitleDone = true;
 			clearFirstTitleTimer();
+			request.completed = true;
 			await safeUi(() => ctx.ui.notify(`Session: ${title}`, "info"));
 		} catch (err) {
 			// Lifecycle cancellation is expected, not a model failure.
@@ -1763,12 +1849,12 @@ export default function (pi: ExtensionAPI) {
 			if (isCtxLive(ctx)) {
 				firstTitleFailures++;
 				const retryDelay = firstTitleRetryDelay();
-				console.error(`[session-recap-title] first title failed: ${err instanceof Error ? err.message : String(err)} (session=${getSessionIdForLog(ctx)}, attempt=${firstTitleFailures}, retryInMs=${retryDelay})`);
-				if (firstTitleFailures >= FIRST_TITLE_FAILURE_NOTICE_AFTER && !firstTitleFailureNotified) {
+				console.error(`[session-recap-title] first title failed: ${err instanceof Error ? err.message : String(err)} (session=${getSessionIdForLog(ctx)}, attempt=${firstTitleFailures}, ${request.archiveProtected ? "automaticRetry=blocked" : `retryInMs=${retryDelay}`})`);
+				if (!request.archiveProtected && firstTitleFailures >= FIRST_TITLE_FAILURE_NOTICE_AFTER && !firstTitleFailureNotified) {
 					firstTitleFailureNotified = true;
 					void safeUi(() => ctx.ui.notify("首标题生成失败，后续回答完成后会继续重试", "warning"));
 				}
-				scheduleFirstTitleRetry(ctx, retryDelay);
+				if (!request.archiveProtected) scheduleFirstTitleRetry(ctx, retryDelay);
 			}
 		} finally {
 			finishRequest(request, ctx);
@@ -1827,6 +1913,7 @@ export default function (pi: ExtensionAPI) {
 				getSessionIdForLog(ctx),
 				previousRecap,
 				(kind, model, response) => persistRecapUsage(pi, kind, model, response),
+				() => request.archiveProtected,
 			);
 			if (requestCanceled(request) || !anchorMatchesCurrent(ctx, startAnchor)) return;
 
@@ -1844,6 +1931,7 @@ export default function (pi: ExtensionAPI) {
 					completedAt: startAnchor.completedAt,
 					coverageEndEntryId: startAnchor.conversationAnchor,
 				});
+				request.completed = true;
 				return;
 			}
 
@@ -1884,6 +1972,7 @@ export default function (pi: ExtensionAPI) {
 					await safeUi(() => ctx.ui.notify(editedSaved.title ? `回顾已保存：${editedSaved.title}` : "回顾已保存", "info"));
 				}
 			}
+			request.completed = true;
 		} catch (err) {
 			// The session may have been replaced while the model call was in
 			if (requestCanceled(request)) return;
@@ -1901,7 +1990,7 @@ export default function (pi: ExtensionAPI) {
 				failedAt = Date.now();
 				pi.appendEntry(RECAP_ATTEMPT_ENTRY, { stateKey: startStateKey, attempts, failedAt });
 			}
-			const canRetry = automatic && attempts < MAX_AUTO_ATTEMPTS;
+			const canRetry = automatic && attempts < MAX_AUTO_ATTEMPTS && !request.archiveProtected;
 			await safeUi(() =>
 				ctx.ui.notify(
 					canRetry
@@ -1943,6 +2032,48 @@ export default function (pi: ExtensionAPI) {
 		}, source));
 	};
 
+	const removeArchiveListener = pi.events?.on?.("pi-web:archive-barrier:v1", (data: unknown) => {
+		if (!data || typeof data !== "object") return;
+		const event = data as { version?: unknown; action?: unknown; operationId?: unknown; sessionId?: unknown; replies?: unknown };
+		if (event.version !== 1 || (event.action !== "prepare" && event.action !== "release")
+			|| typeof event.operationId !== "string" || typeof event.sessionId !== "string" || !Array.isArray(event.replies)) return;
+		const replies = event.replies;
+		const reply = (status: "ready" | "busy" | "blocked", extra: Record<string, string> = {}) => {
+			replies.push({ participant: "session-recap-title", status, ...extra });
+		};
+		if (archiveOperationId && (archiveOperationId !== event.operationId || archiveSessionId !== event.sessionId)) {
+			reply("blocked", { reason: "another_archive_operation" });
+			return;
+		}
+		if (event.action === "release") {
+			if (activeRequest || archiveIssue) {
+				reply("blocked", { reason: archiveIssue ?? "background_request_running" });
+				return;
+			}
+			archiveOperationId = undefined;
+			archiveSessionId = undefined;
+			archiveIssue = undefined;
+			reply("ready");
+			return;
+		}
+		archiveOperationId = event.operationId;
+		archiveSessionId = event.sessionId;
+		if (retryTimer || (firstTitleTimer && firstTitleFailures > 0)) {
+			clearRetryTimer();
+			clearFirstTitleTimer();
+			archiveIssue = "background_retry_requires_confirmation";
+		} else if (firstTitleTimer && archiveContext && runtimeActive && isCtxLive(archiveContext)) {
+			clearFirstTitleTimer();
+			queueFirstTitle(archiveContext, archiveContext.sessionManager.getBranch() as Entry[]);
+		}
+		if (activeRequest) {
+			activeRequest.archiveProtected = true;
+			reply("busy", { kind: activeRequest.kind, workId: activeRequest.id });
+		}
+		else if (archiveIssue || pendingCountAnchor) reply("blocked", { reason: archiveIssue ?? "background_work_unconfirmed" });
+		else reply("ready");
+	});
+
 	// `agent_settled` means Pi will not retry, compact, or continue this run.
 	// Use same boundary as automatic Recap, and derive title input from the
 	// first completed user turn before checking the effective-question trigger.
@@ -1965,7 +2096,13 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
-	pi.on("input", async () => invalidatePendingRecap());
+	pi.on("input", async (_event, ctx) => {
+		if (isSessionArchivePending(ctx)) {
+			await safeUi(() => ctx.ui.notify("会话正在归档，请先处理归档状态再发送消息", "warning"));
+			return { action: "handled" };
+		}
+		invalidatePendingRecap();
+	});
 	pi.on("session_before_switch", async () => invalidateSessionIdentity());
 	pi.on("session_before_fork", async () => invalidateSessionIdentity());
 	pi.on("session_before_tree", async () => invalidateSessionIdentity());
@@ -1977,6 +2114,8 @@ export default function (pi: ExtensionAPI) {
 		invalidateSessionIdentity();
 		runtimeActive = false;
 		activeSessionKey = undefined;
+		archiveContext = undefined;
+		removeArchiveListener?.();
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
@@ -1985,6 +2124,12 @@ export default function (pi: ExtensionAPI) {
 		clearRetryTimer();
 		pendingCountAnchor = undefined;
 		runtimeActive = true;
+		archiveContext = ctx;
+		if (archiveSessionId && archiveSessionId !== ctx.sessionManager.getSessionId()) {
+			archiveOperationId = undefined;
+			archiveSessionId = undefined;
+			archiveIssue = undefined;
+		}
 		// Rebuild auto-title facts from the session itself: a refresh must not
 		// silently reset a persisted first title or a cumulative Recap title.
 		const saved = readLatestSavedRecap(ctx);
@@ -2005,7 +2150,7 @@ export default function (pi: ExtensionAPI) {
 		if (saved?.recap) setRecapWidget(ctx, saved.recap, saved.title);
 		else if (ctx.hasUI) void safeUi(() => ctx.ui.setWidget(WIDGET_KEY, undefined));
 
-		if (isDisabled() || !ctx.hasUI) return;
+		if (isDisabled() || !ctx.hasUI || archiveOperationId || isSessionArchivePending(ctx)) return;
 		if (!firstTitleDone) {
 			firstTitleTimer = setTimeout(() => {
 				firstTitleTimer = undefined;
@@ -2046,7 +2191,7 @@ export default function (pi: ExtensionAPI) {
 		try {
 			const edited = await showRecap(ctx, saved.recap, saved.title, request.controller.signal);
 			if (requestCanceled(request) || !anchorMatchesCurrent(ctx, editAnchor)) return;
-			if (edited === undefined || edited === saved.recap) return;
+			if (edited === undefined || edited === saved.recap) { request.completed = true; return; }
 			const fields = editedRecapFields(edited, saved.tasks);
 			if (!fields.recap) {
 				await safeUi(() => ctx.ui.notify("回顾格式无效，未保存", "warning"));
@@ -2054,6 +2199,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			const next = appendSavedRecap(ctx, { ...saved, ...fields }, saved, true);
 			if (next.title) applyEditedTitle(next.title, saved.title);
+			request.completed = true;
 			await safeUi(() => ctx.ui.notify(next.title ? `回顾已保存：${next.title}` : "回顾已保存", "info"));
 		} finally {
 			finishRequest(request, ctx);
