@@ -1556,6 +1556,15 @@ export default function (pi: ExtensionAPI) {
 		activeRequest = request;
 		return request;
 	};
+	const notifyArchiveBarrierUpdate = () => {
+		if (!archiveOperationId || !archiveSessionId || activeRequest) return;
+		pi.events?.emit?.("pi-web:archive-barrier-update:v1", {
+			version: 1,
+			participant: "session-recap-title",
+			operationId: archiveOperationId,
+			sessionId: archiveSessionId,
+		});
+	};
 	const cancelActiveRequest = () => {
 		const request = activeRequest;
 		if (!request) return;
@@ -1563,6 +1572,7 @@ export default function (pi: ExtensionAPI) {
 		if (archiveOperationId) archiveIssue = "background_request_interrupted";
 		activeRequest = undefined;
 		request.controller.abort(new Error("Recap request invalidated"));
+		notifyArchiveBarrierUpdate();
 	};
 	const requestCanceled = (request: ActiveRequest): boolean =>
 		request.canceled || request.generation !== sessionGeneration;
@@ -1792,6 +1802,7 @@ export default function (pi: ExtensionAPI) {
 		if (archiveOperationId && !request.completed) archiveIssue = "background_request_result_unknown";
 		activeRequest = undefined;
 		if (!archiveIssue) flushPendingCountRecap(ctx);
+		notifyArchiveBarrierUpdate();
 	};
 
 	const queueCountRecap = (ctx: ExtensionContext, anchor: RecapAnchor) => {

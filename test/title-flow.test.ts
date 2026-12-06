@@ -188,6 +188,8 @@ test("archive waits for both an active title and its queued recap", async () => 
 	completeSimpleImpl = () => new Promise((resolve) => { finishTitle = resolve; });
 	recapSimpleImpl = () => new Promise((resolve) => { finishRecap = resolve; });
 	const { handlers, ctx, events } = boot();
+	const updates: Array<Record<string, unknown>> = [];
+	events.on("pi-web:archive-barrier-update:v1", (event) => updates.push(event as Record<string, unknown>));
 	await handlers.session_start({}, ctx);
 	await handlers.agent_settled({}, ctx);
 	await new Promise((resolve) => setTimeout(resolve, 0));
@@ -197,12 +199,19 @@ test("archive waits for both an active title and its queued recap", async () => 
 	expect(first.workId).toBeTruthy();
 	finishTitle({ content: [{ type: "text", text: GOOD_TITLE }], stopReason: "end" });
 	await new Promise((resolve) => setTimeout(resolve, 0));
+	expect(updates).toHaveLength(0);
 	const second = archiveBarrier(events);
 	expect(second.status).toBe("busy");
 	expect(second.kind).toBe("recap");
 	expect(second.workId).not.toBe(first.workId);
 	finishRecap({ content: [{ type: "text", text: GOOD_RECAP }], stopReason: "end" });
 	await new Promise((resolve) => setTimeout(resolve, 0));
+	expect(updates).toEqual([{
+		version: 1,
+		participant: "session-recap-title",
+		operationId: "archive-1",
+		sessionId: currentSessionId,
+	}]);
 	expect(archiveBarrier(events).status).toBe("ready");
 	expect(appendedData.some((entry) => entry.customType === "session-recap-title:title")).toBe(true);
 	expect(appendedData.some((entry) => entry.customType === "session-recap-title:result")).toBe(true);
@@ -239,12 +248,20 @@ test("a failed in-flight paid request stays blocked instead of retrying during a
 	let failTitle!: (error: Error) => void;
 	completeSimpleImpl = () => new Promise((_resolve, reject) => { failTitle = reject; });
 	const { handlers, ctx, events } = boot();
+	const updates: Array<Record<string, unknown>> = [];
+	events.on("pi-web:archive-barrier-update:v1", (event) => updates.push(event as Record<string, unknown>));
 	await handlers.session_start({}, ctx);
 	await handlers.agent_settled({}, ctx);
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	expect(archiveBarrier(events).status).toBe("busy");
 	failTitle(new Error("unknown provider outcome"));
 	await new Promise((resolve) => setTimeout(resolve, 30));
+	expect(updates).toEqual([{
+		version: 1,
+		participant: "session-recap-title",
+		operationId: "archive-1",
+		sessionId: currentSessionId,
+	}]);
 	const stopped = archiveBarrier(events);
 	expect(stopped.status).toBe("blocked");
 	expect(stopped.reason).toBe("background_request_result_unknown");
