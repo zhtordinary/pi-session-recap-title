@@ -1,8 +1,9 @@
 {
   "name": "session-recap-title",
-  "version": "1.0.1-local.2",
-  "private": true,
+  "version": "1.0.1",
+  "license": "MIT",
   "description": "Combined session recap and AI Chinese session title",
+  "files": ["README.md", "LICENSE", "index.ts", "lib"],
   "scripts": {
     "test": "for file in test/*.test.ts test/*.test.mjs; do bun test \"$file\" || exit 1; done",
     "test:node": "node --test test/question-threshold.test.mjs test/thinking-level.test.mjs test/archive-pending.test.mjs"
