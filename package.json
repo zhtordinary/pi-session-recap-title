@@ -1,11 +1,15 @@
 {
-  "name": "session-recap-title",
+  "name": "pi-session-recap-title",
   "version": "1.0.2",
   "license": "MIT",
   "description": "Combined session recap and AI Chinese session title",
+  "homepage": "https://github.com/zhtordinary/pi-session-recap-title#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/zhtordinary/session-recap-title.git"
+    "url": "git+https://github.com/zhtordinary/pi-session-recap-title.git"
+  },
+  "bugs": {
+    "url": "https://github.com/zhtordinary/pi-session-recap-title/issues"
   },
   "files": ["README.md", "LICENSE", "index.ts", "lib"],
   "scripts": {
