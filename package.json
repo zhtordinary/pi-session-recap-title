@@ -3,6 +3,10 @@
   "version": "1.0.2",
   "license": "MIT",
   "description": "Combined session recap and AI Chinese session title",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zhtordinary/session-recap-title.git"
+  },
   "files": ["README.md", "LICENSE", "index.ts", "lib"],
   "scripts": {
     "test": "for file in test/*.test.ts test/*.test.mjs; do bun test \"$file\" || exit 1; done",
