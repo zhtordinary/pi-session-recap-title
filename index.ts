@@ -2094,7 +2094,7 @@ export default function (pi: ExtensionAPI) {
 		queueMicrotask(() => {
 			fire((async () => {
 				clearFirstTitleTimer();
-				if (isDisabled() || !ctx.hasUI || !runtimeActive) return;
+				if (isDisabled() || !runtimeActive || !isCtxLive(ctx) || !ctx.hasUI) return;
 				const entries = ctx.sessionManager.getBranch() as Entry[];
 
 				queueFirstTitle(ctx, entries);
