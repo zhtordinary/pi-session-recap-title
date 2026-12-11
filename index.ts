@@ -2088,23 +2088,29 @@ export default function (pi: ExtensionAPI) {
 	// `agent_settled` means Pi will not retry, compact, or continue this run.
 	// Use same boundary as automatic Recap, and derive title input from the
 	// first completed user turn before checking the effective-question trigger.
-	pi.on("agent_settled", async (_event, ctx) => {
-		clearFirstTitleTimer();
-		if (isDisabled() || !ctx.hasUI || !runtimeActive) return;
-		const entries = ctx.sessionManager.getBranch() as Entry[];
+	// All work is deferred so the lifecycle event itself never holds the main
+	// run or its completion state open.
+	pi.on("agent_settled", (_event, ctx) => {
+		queueMicrotask(() => {
+			fire((async () => {
+				clearFirstTitleTimer();
+				if (isDisabled() || !ctx.hasUI || !runtimeActive) return;
+				const entries = ctx.sessionManager.getBranch() as Entry[];
 
-		queueFirstTitle(ctx, entries);
+				queueFirstTitle(ctx, entries);
 
-		const anchor = captureAnchor(ctx, Date.now(), true);
-		if (!anchor) return;
-		const priorAttempt = readLatestRecapAttempt(ctx, anchor.stateKey);
-		if (lastDraftedStateKey === anchor.stateKey || (priorAttempt?.attempts ?? 0) >= MAX_AUTO_ATTEMPTS) return;
-		// Persist the count anchor before starting the request so a failed or
-		// interrupted threshold recap can resume on the next session start.
-		if (countEffectiveQuestionsSinceRecap(entries) >= RECAP_QUESTION_THRESHOLD) {
-			persistAnchor(ctx, anchor);
-			queueCountRecap(ctx, anchor);
-		}
+				const anchor = captureAnchor(ctx, Date.now(), true);
+				if (!anchor) return;
+				const priorAttempt = readLatestRecapAttempt(ctx, anchor.stateKey);
+				if (lastDraftedStateKey === anchor.stateKey || (priorAttempt?.attempts ?? 0) >= MAX_AUTO_ATTEMPTS) return;
+				// Persist the count anchor before starting the request so a failed or
+				// interrupted threshold recap can resume on the next session start.
+				if (countEffectiveQuestionsSinceRecap(entries) >= RECAP_QUESTION_THRESHOLD) {
+					persistAnchor(ctx, anchor);
+					queueCountRecap(ctx, anchor);
+				}
+			})());
+		});
 	});
 
 	pi.on("input", async (_event, ctx) => {

@@ -361,6 +361,29 @@ test("agent_settled generates the first title from the final visible answer", as
 	expect(appendedEntries).toContain("session-recap-title:title");
 });
 
+test("agent_settled defers recap work outside the lifecycle callback", async () => {
+	currentSessionName = "手动标题";
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "请修复问题" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "问题已修复并且完成验证。" } },
+	];
+	completeSimpleImpl = async () => ({ content: [{ type: "text", text: GOOD_TITLE }], stopReason: "end" });
+	const { handlers, ctx } = boot();
+	await handlers.session_start({ type: "session_start", reason: "startup" }, ctx);
+	const getBranch = ctx.sessionManager.getBranch;
+	let lifecycleCallbackReturned = false;
+	ctx.sessionManager.getBranch = () => {
+		expect(lifecycleCallbackReturned).toBe(true);
+		return getBranch();
+	};
+	const result = handlers.agent_settled({ type: "agent_settled" }, ctx);
+	lifecycleCallbackReturned = true;
+	await result;
+	await new Promise((resolve) => setTimeout(resolve, 50));
+	expect(recapCalls).toBe(1);
+	await handlers.session_shutdown({}, ctx);
+});
+
 test("automatic recap uses a stable short-cache session key for each turn", async () => {
 	setThinkingLevel("low");
 	titleCalls = 0;
