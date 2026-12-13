@@ -20,15 +20,23 @@ jobs:
           bun-version: latest
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 22
+          node-version: 24
           registry-url: https://registry.npmjs.org
       - name: Install dependencies
         run: |
-          bun install --no-save --ignore-scripts
-          bun add --no-save --ignore-scripts jiti@2.7.0 @earendil-works/pi-ai@1.9.1 @earendil-works/pi-coding-agent@1.9.1
+          bun add --no-save --ignore-scripts jiti@2.7.0 @earendil-works/pi-ai@1.10.0 @earendil-works/pi-coding-agent@1.10.0 typescript@5.9.3 @types/node@24.10.0
       - name: Verify package tag
         run: node -e 'const expected = "v" + require("./package.json").version; if (process.env.GITHUB_REF_NAME !== expected) { console.error(`expected ${expected}, got ${process.env.GITHUB_REF_NAME}`); process.exit(1); }'
-      - name: Test
-        run: bun test
-      - name: Publish with provenance
+      - name: Verify source and package
+        run: |
+          npm run typecheck
+          npm test
+          npm run test:node
+          npm pack --dry-run --ignore-scripts --json | node -e '
+            const assert = require("node:assert/strict");
+            const [pack] = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            const files = pack.files.map(({ path }) => path).sort();
+            assert.deepEqual(files, ["CHANGELOG.md", "LICENSE", "README.md", "index.ts", "lib/question-threshold.ts", "package.json"]);
+          '
+      - name: Publish through npm Trusted Publishing
         run: npm publish --access public

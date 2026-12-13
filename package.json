@@ -1,8 +1,8 @@
 {
   "name": "pi-session-recap-title",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "license": "MIT",
-  "description": "Combined session recap and AI Chinese session title",
+  "description": "Cumulative session recaps and searchable AI session titles",
   "homepage": "https://github.com/zhtordinary/pi-session-recap-title#readme",
   "repository": {
     "type": "git",
@@ -11,8 +11,9 @@
   "bugs": {
     "url": "https://github.com/zhtordinary/pi-session-recap-title/issues"
   },
-  "files": ["README.md", "LICENSE", "index.ts", "lib"],
+  "files": ["CHANGELOG.md", "README.md", "LICENSE", "index.ts", "lib"],
   "scripts": {
+    "typecheck": "tsc --noEmit --target es2022 --module preserve --moduleResolution bundler --strict --skipLibCheck --types node index.ts lib/question-threshold.ts",
     "test": "for file in test/*.test.ts test/*.test.mjs; do bun test \"$file\" || exit 1; done",
     "test:node": "node --test test/question-threshold.test.mjs test/thinking-level.test.mjs test/archive-pending.test.mjs"
   },

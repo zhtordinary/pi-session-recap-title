@@ -68,6 +68,18 @@ test("still updates a task when model supplies a strong stable ID", () => {
 	expect(merged).toEqual([{ id: "usage-audit", title: "用量审计并完成验证", status: "completed" }]);
 });
 
+test("keeps a recap title unless a supported change is explicit", () => {
+	const previous = "完成 Reader 适配";
+	const title = "Reader 与官方 Pi Web 融合差异核对";
+	const tasks = [{ title: "核对融合差异", status: "completed" }];
+	for (const titleChange of [undefined, "status", "clarify"]) {
+		const result = parseRecapResult(JSON.stringify({ title, tasks, titleChange }), previous);
+		expect(result?.title).toBe(titleChange === "clarify" ? title : previous);
+		expect(result?.tasks).toEqual(tasks);
+	}
+	expect(parseRecapResult(`○ ${title}\n└─ 1.核对融合差异 ✓`, previous)?.title).toBe(previous);
+});
+
 test("accepts a structurally valid task-flow response without JSON wrapping", () => {
 	const result = parseRecapResult([
 		"○ 回顾任务：修复输出兼容",

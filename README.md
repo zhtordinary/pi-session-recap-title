@@ -1,6 +1,6 @@
 # pi-session-recap-title
 
-Pi extension for cumulative session recaps and Chinese session titles.
+Pi extension for cumulative session recaps and searchable session titles.
 
 The npm package and plugin identity are `pi-session-recap-title`. To preserve
 existing JSONL and local configuration, the runtime keeps the
@@ -9,6 +9,14 @@ configuration directory. The package is loaded by Pi and integrates with Pi-Web
 Reader through the `session-recap-title:result` and related custom session
 entries. It uses the active Pi model by default and does not include provider
 credentials.
+
+## Session titles
+
+The first completed turn provides a short title centered on the user's concrete
+goal and recognizable terms. Later recaps keep that title while the task list
+tracks progress, verification, and follow-up work. Recap can propose a new
+title when the main goal changes or the existing title needs clarification.
+Manual session names and explicit edits to Recap titles remain authoritative.
 
 ## Requirements
 

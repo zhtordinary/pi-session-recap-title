@@ -7,16 +7,26 @@
  *
  * Run: bun test test/title-flow.test.ts
  */
-import { mock, test, expect, afterEach } from "bun:test";
+import { mock, test, expect, afterEach, afterAll } from "bun:test";
 import fs from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-const TEST_AGENT_DIR = "/tmp/recap-test/agent";
-const TEST_CONFIG_DIR = `${TEST_AGENT_DIR}/session-recap-title`;
+const TEST_ROOT = fs.mkdtempSync(join(tmpdir(), "recap-title-flow-"));
+const TEST_AGENT_DIR = join(TEST_ROOT, "agent");
+const TEST_CONFIG_DIR = join(TEST_AGENT_DIR, "session-recap-title");
+const SESSION_FILE = join(TEST_ROOT, "title-flow-session.json");
+const SECOND_SESSION_FILE = join(TEST_ROOT, "title-flow-session-2.json");
+const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 process.env.PI_CODING_AGENT_DIR = TEST_AGENT_DIR;
-fs.mkdirSync("/tmp/recap-test", { recursive: true });
 fs.mkdirSync(TEST_CONFIG_DIR, { recursive: true });
-fs.writeFileSync("/tmp/recap-test/title-flow-session.json", "");
-fs.writeFileSync("/tmp/recap-test/title-flow-session-2.json", "");
+fs.writeFileSync(SESSION_FILE, "");
+fs.writeFileSync(SECOND_SESSION_FILE, "");
+afterAll(() => {
+	if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+	fs.rmSync(TEST_ROOT, { recursive: true });
+});
 const setThinkingLevel = (thinkingLevel: "auto" | "low") => fs.writeFileSync(`${TEST_CONFIG_DIR}/config.json`, JSON.stringify({ mode: "follow", thinkingLevel }));
 setThinkingLevel("low");
 
@@ -69,9 +79,6 @@ mock.module("@earendil-works/pi-ai/compat", () => ({
 }));
 
 const { default: factory } = await import("../index.ts");
-
-const SESSION_FILE = "/tmp/recap-test/title-flow-session.json";
-const SECOND_SESSION_FILE = "/tmp/recap-test/title-flow-session-2.json";
 
 let currentSessionId = "session-1";
 let currentSessionFile = SESSION_FILE;
@@ -352,7 +359,7 @@ test("agent_settled generates the first title from the final visible answer", as
 	expect(lastPrompt).not.toContain("中间说明");
 	expect(lastPrompt).not.toContain("秘密路径");
 	expect(lastPrompt).not.toContain("工具结果不应进入标题素材");
-	expect(lastPrompt).toContain("Describe the user's concrete goal or the outcome, not the act of chatting.");
+	expect(lastPrompt).toContain("用户能凭标题在会话列表定位这条会话");
 	expect(lastOptions.reasoning).toBe("max");
 	expect(lastOptions.maxTokens).toBeUndefined();
 	expect(sessionNames).toEqual([GOOD_TITLE]);
@@ -442,6 +449,23 @@ test("normalizes a single title separator to fullwidth punctuation", async () =>
 	await handlers["session_shutdown"]({}, ctx);
 });
 
+
+test("accepts a short first title that keeps the named tool", async () => {
+	sessionNames.length = 0;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "用 ask 插件问三个问题" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "已完成三个问题的提问。" } },
+	];
+	completeSimpleImpl = async () => ({ content: [{ type: "text", text: "ask 三题问答" }], stopReason: "end" });
+	const { handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
+	await new Promise((r) => setTimeout(r, 100));
+	expect(sessionNames).toEqual(["ask 三题问答"]);
+	expect(lastPrompt).toContain("用 ask 插件问三个问题");
+	expect(lastPrompt).toContain("ask 三题问答");
+	await handlers["session_shutdown"]({}, ctx);
+});
 
 test("accepts mixed Latin/CJK title with punctuation", async () => {
 	sessionNames.length = 0;
@@ -657,53 +681,86 @@ test("manual rename after auto title is not overwritten by later recap", async (
 	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
 	currentSessionName = "用户自定义标题";
 	recapSimpleImpl = async () => ({
-		content: [{ type: "text", text: JSON.stringify({ title: "后续项目：不应覆盖用户标题", tasks: [{ title: "后续任务", status: "active" }] }) }],
+		content: [{ type: "text", text: JSON.stringify({ title: "后续项目：不应覆盖用户标题", titleChange: "scope", tasks: [{ title: "后续任务", status: "active" }] }) }],
 		stopReason: "end",
 	});
 	await commands["recap"]("", ctx);
+	expect(appendedData.find((entry) => entry.customType === "session-recap-title:result")?.data)
+		.toMatchObject({ title: "后续项目：不应覆盖用户标题" });
 	expect(currentSessionName).toBe("用户自定义标题");
 });
 
-test("each recap refreshes the cumulative task-flow title", async () => {
+test("Recap keeps the first title through verification, landing and cleanup", async () => {
 	sessionNames.length = 0;
-	titleCalls = 0;
+	const title = "乐观消息恢复后乱序修复";
+	currentSessionName = title;
+	entries = [
+		{ id: "t1", type: "custom", customType: "session-recap-title:title", data: { title } },
+		{ id: "u1", type: "message", message: { role: "user", content: "修复乐观消息恢复后乱序" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "已修复，待验收。" } },
+	];
+	const { commands, handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	for (const [index, step] of ["核验消息顺序", "合入主线", "清理红测工作树"].entries()) {
+		entries.push(
+			{ id: `u${index + 2}`, type: "message", message: { role: "user", content: step } },
+			{ id: `a${index + 2}`, type: "message", message: { role: "assistant", content: `已${step}。乐观消息恢复后保持原顺序，未重复插入，不再新增交付事项。` } },
+		);
+		const tasks = [{ id: "message-order", title, status: index === 2 ? "completed" : "active" }];
+		recapSimpleImpl = async () => ({
+			content: [{ type: "text", text: JSON.stringify({ title: `完成${step}`, tasks }) }],
+			stopReason: "end",
+		});
+		await commands["recap"]("", ctx);
+		expect(appendedData.filter((entry) => entry.customType === "session-recap-title:result").at(-1)?.data)
+			.toMatchObject({ title, tasks });
+		expect(lastRecapPrompt).toContain(`"title": "${title}"`);
+	}
+	expect(sessionNames).toEqual([]);
+	await handlers["session_shutdown"]({}, ctx);
+});
+
+test("Recap can rename an automatic title when the user changes the main goal", async () => {
+	sessionNames.length = 0;
 	currentSessionName = GOOD_TITLE;
-	const aggregateTitle = "全任务流转：统一总标题";
+	const newTitle = "CPA 历史账期缺证修复";
 	entries = [
 		{ id: "t1", type: "custom", customType: "session-recap-title:title", data: { title: GOOD_TITLE } },
 		{ id: "u1", type: "message", message: { role: "user", content: "首个任务" } },
-		{ id: "a1", type: "message", message: { role: "assistant", content: "首个任务已经完成并确认结果正常，准备继续维护后续工作，同时保留后续任务流转并核对新的状态变化。" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "已完成首个任务。" } },
 		{
 			id: "r1",
 			type: "custom",
 			customType: "session-recap-title:result",
 			data: {
-				recap: `○ ${GOOD_TITLE}\n• 任务流转：\n└─ 1.首个任务 ✓`,
+				recap: `○ ${GOOD_TITLE}\n└─ 1.首个任务 ✓`,
 				title: GOOD_TITLE,
 				tasks: [{ id: "task-1", title: "首个任务", status: "completed" }],
 				coverageEndEntryId: "a1",
 				revision: 1,
 			},
 		},
+		{ id: "u2", type: "message", message: { role: "user", content: "改做 CPA 历史账期缺证修复" } },
+		{ id: "a2", type: "message", message: { role: "assistant", content: "已切换到历史账期缺证修复，先检查关闭账号的账期数据和缺证状态。" } },
+	];
+	const tasks = [
+		{ id: "task-1", title: "首个任务", status: "completed" },
+		{ id: "billing-evidence", title: newTitle, status: "active" },
 	];
 	recapSimpleImpl = async () => ({
-		content: [{ type: "text", text: JSON.stringify({
-			title: aggregateTitle,
-			tasks: [
-				{ id: "task-1", title: "首个任务", status: "completed" },
-				{ title: "后续任务", status: "active" },
-			],
-		}) }],
+		content: [{ type: "text", text: JSON.stringify({ title: newTitle, titleChange: "scope", tasks }) }],
 		stopReason: "end",
 	});
 	const { commands, handlers, ctx } = boot();
 	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
 	await commands["recap"]("", ctx);
 	const result = appendedData.find((entry) => entry.customType === "session-recap-title:result");
-	expect((result?.data as { title?: string })?.title).toBe(aggregateTitle);
+	expect(result?.data).toMatchObject({ title: newTitle, tasks });
+	expect(result?.data).not.toHaveProperty("titleChange");
+	expect(lastRecapPrompt).toContain("改做 CPA 历史账期缺证修复");
 	expect(lastRecapPrompt).toContain("首个任务");
-	expect(lastRecapPrompt).toContain("Describe the user's concrete goal or the outcome, not the act of chatting.");
-	expect(sessionNames).toEqual([aggregateTitle]);
+	expect(sessionNames).toEqual([newTitle]);
+	await handlers["session_shutdown"]({}, ctx);
 });
 
 test("repairs an invalid Recap response before consuming automatic retry", async () => {

@@ -2,14 +2,24 @@
  * Behavioral test for session-recap-title stale-ctx fix.
  * Runs the real factory with mocked AI calls + a fake ctx that can go "stale"
  * (sessionManager throws the same error pi throws after reload).
- * Run: bun test /tmp/recap-test/recap.test.ts
+ * Run: bun test test/stale-ctx.test.ts
  */
-import { mock, test, expect } from "bun:test";
+import { mock, test, expect, afterAll } from "bun:test";
 import fs from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 // captureAnchor needs a real session file for snapshotSessionFile (statSync).
-fs.mkdirSync("/tmp/recap-test", { recursive: true });
-fs.writeFileSync("/tmp/recap-test/fake-session.json", "");
+const TEST_ROOT = fs.mkdtempSync(join(tmpdir(), "recap-stale-ctx-"));
+const SESSION_FILE = join(TEST_ROOT, "fake-session.json");
+const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+process.env.PI_CODING_AGENT_DIR = TEST_ROOT;
+fs.writeFileSync(SESSION_FILE, "");
+afterAll(() => {
+	if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+	fs.rmSync(TEST_ROOT, { recursive: true });
+});
 
 const STALE_ERR = new Error(
 	"This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx.",
@@ -49,7 +59,6 @@ mock.module("@earendil-works/pi-ai/compat", () => ({
 const { default: factory, parseRecapResult } = await import("../index.ts");
 
 // --- fake building blocks ---------------------------------------------
-const SESSION_FILE = "/tmp/recap-test/fake-session.json";
 const TEST_MODEL = { provider: "anthropic", id: "claude-sonnet-4-6", reasoning: true, contextWindow: 128000, maxTokens: 8192 };
 
 let entries = [
@@ -177,10 +186,9 @@ test("正常 /recap 生成回顾与标题（功能未破坏）", async () => {
 	const { pi } = boot(stale);
 	await pi.commands["recap"]("", makeCtx(stale));
 	expect(sessionName).toBe(GOOD_TITLE); // AI title applied
-	expect(lastRecapPrompt).toContain("Describe the user's concrete goal or the outcome, not the act of chatting.");
-	expect(lastRecapPrompt).toContain("8-24");
-	expect(lastRecapPrompt).toContain("title 是全部任务流转的总标题");
-	expect(lastRecapPrompt).toContain("title 只写一个简洁、具体、可读的标题");	expect(lastRecapPrompt).toContain("用户提问可能包含错别字，如发现请直接纠正");
+	expect(lastRecapPrompt).toContain("用户能凭标题在会话列表定位这条会话");
+	expect(lastRecapPrompt).toContain("已有 title 仍能定位主目标时逐字保留");
+	expect(lastRecapPrompt).toContain("用户提问可能包含错别字，如发现请直接纠正");
 	expect(lastRecapOptions.cacheRetention).toBe("short");
 	expect(lastRecapOptions.sessionId).toMatch(/^recap-[0-9a-f]{58}$/);
 	const recapEntry = pi.appended.find((e) => e.customType === "session-recap-title:result");
@@ -391,7 +399,7 @@ test("stale recap editor result is not appended after new input", async () => {
 	expect(pi.appended.some((entry) => entry.customType === "session-recap-title:result")).toBe(false);
 });
 
-test("0 有效问题（纯“继续”）的 recap 仍生成累计总标题", async () => {
+test("手动 Recap 可在没有新有效问题时给未命名会话起标题", async () => {
 	entries = [
 		{
 			id: "u1",
@@ -408,8 +416,6 @@ test("0 有效问题（纯“继续”）的 recap 仍生成累计总标题", as
 			message: { role: "assistant", content: "好的，我继续处理这个任务，先检查相关代码文件，然后定位问题并修复，最后运行测试验证结果是否正确。" },
 		},
 	];
-	// The model returns a title from the complete task flow even when no new
-	// effective question was added; this is a manual /recap request.
 	completeSimpleImpl = async () => ({
 		content: [{ type: "text", text: GOOD_RECAP }],
 		stopReason: "end",
@@ -418,8 +424,6 @@ test("0 有效问题（纯“继续”）的 recap 仍生成累计总标题", as
 	const stale = { get: () => false };
 	const { pi } = boot(stale);
 	await pi.commands["recap"]("", makeCtx(stale));
-	// Recap title is generated from the complete task flow and applied to the
-	// session name when no manual name exists.
 	expect(sessionName).toBe(GOOD_TITLE);
 	expect(notifications.some((n) => n.includes(`回顾已生成：${GOOD_TITLE}`))).toBe(true);
 	const recapEntry = pi.appended.find((e) => e.customType === "session-recap-title:result");
