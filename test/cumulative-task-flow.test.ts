@@ -65,12 +65,12 @@ test("assigns stable non-positional IDs to new tasks", () => {
 	const first = assignTaskIds([{ id: "task-1", title: "修复消息乱序", status: "active" }]);
 	const repeated = assignTaskIds([{ title: "修复消息乱序", status: "completed" }]);
 	expect(first[0].id).toMatch(/^task-h[0-9a-f]{16}$/);
-	expect(repeated[0].id).toBe(first[0].id);
+	expect(repeated[0].id).toMatch(/^task-h[0-9a-f]{16}$/);
+	expect(repeated[0].id).not.toBe(first[0].id);
 });
 
-test("new IDs with numeric hash bytes remain stable after reload and rename", () => {
-	const previous = assignTaskIds([{ title: "任务621", status: "active" }]);
-	expect(previous[0].id).toBe("task-h5310349597844962");
+test("existing IDs with numeric hash bytes remain stable after reload and rename", () => {
+	const previous = [{ id: "task-h5310349597844962", title: "任务621", status: "active" as const }];
 	const reloaded = assignTaskIds(previous, [], true);
 	const updated = assignTaskIds(mergeTaskFlow(reloaded, [
 		{ id: previous[0].id, title: "任务621已完成", status: "completed" },
@@ -149,15 +149,15 @@ test("uses a vacated old title for a task at its explicit weak position", () => 
 	]);
 });
 
-test("reserves unchanged task identities before positional fallback in edits", () => {
+test("reserves explicit identities when inserting a new task", () => {
 	const previous = [
 		{ id: "stable-a", title: "任务 A", status: "active" as const },
 		{ id: "stable-b", title: "任务 B", status: "completed" as const },
 	];
 	const tasks = assignTaskIds([
 		{ title: "新增任务 C", status: "active" },
-		{ title: "任务 A", status: "active" },
-		{ title: "任务 B", status: "completed" },
+		{ id: "stable-a", title: "任务 A", status: "active" },
+		{ id: "stable-b", title: "任务 B", status: "completed" },
 	], previous);
 	expect(tasks).toEqual([
 		{ id: expect.stringMatching(/^task-h[0-9a-f]{16}$/), title: "新增任务 C", status: "active" },
@@ -166,13 +166,17 @@ test("reserves unchanged task identities before positional fallback in edits", (
 	]);
 });
 
-test("preserves same-title task IDs in order during id-less edits", () => {
+test("ID-less same-title additions never silently reuse old identities", () => {
 	const previous = [
 		{ id: "stable-a", title: "同名任务", status: "active" as const },
 		{ id: "stable-b", title: "同名任务", status: "completed" as const },
 	];
 	const tasks = assignTaskIds(previous.map(({ title, status }) => ({ title, status })), previous);
-	expect(tasks).toEqual(previous);
+	expect(new Set(tasks.map((task) => task.id)).size).toBe(2);
+	for (const task of tasks) {
+		expect(task.id).toMatch(/^task-h[0-9a-f]{16}$/);
+		expect(previous.some((old) => old.id === task.id)).toBe(false);
+	}
 });
 
 test("reserves explicit stable IDs before matching id-less titles", () => {
@@ -369,6 +373,7 @@ test("invalid or partial model responses do not silently become the prior baseli
 		{ title: "任务流转回顾" },
 		{ tasks: "not an array" },
 		{ tasks: [{ title: "检验", status: "compeleted" }] },
+		{ tasks: [{ title: "检验" }] },
 		{ tasks: [{ title: "检验", status: "active" }, {}] },
 		{ tasks: [{ id: "stable-a", title: "检验", status: "active" }, { id: "stable-a", title: "部署", status: "active" }] },
 	];

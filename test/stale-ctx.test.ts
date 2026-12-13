@@ -57,7 +57,7 @@ mock.module("@earendil-works/pi-ai/compat", () => ({
 	setBedrockProviderModule: () => {},
 }));
 
-const { default: factory, formatTaskFlow, parseRecapResult } = await import("../index.ts");
+const { default: factory, assignTaskIds, formatTaskFlow, parseRecapResult } = await import("../index.ts");
 
 // --- fake building blocks ---------------------------------------------
 const TEST_MODEL = { provider: "anthropic", id: "claude-sonnet-4-6", reasoning: true, contextWindow: 128000, maxTokens: 8192 };
@@ -125,6 +125,7 @@ function makeCtx(stale: { get: () => boolean }) {
 			setWidget: () => {},
 			setStatus: () => {},
 			editor: (title: string, prefill: string, options?: { signal?: AbortSignal }) => editorImpl(title, prefill, options),
+			confirm: (title: string, message: string) => confirmImpl(title, message),
 		},
 	};
 }
@@ -164,6 +165,7 @@ function createPi() {
 let notifications: string[] = [];
 let sessionName: string | undefined;
 let editorResult: string | undefined;
+let confirmImpl: (title: string, message: string) => Promise<boolean> = async () => false;
 let editorImpl: (title: string, prefill: string, options?: { signal?: AbortSignal }) => Promise<string | undefined> = async (_title, prefill) => editorResult ?? prefill;
 const errorLogs: string[] = [];
 
@@ -171,6 +173,7 @@ function boot(stale: { get: () => boolean }) {
 	notifications = [];
 	sessionName = undefined;
 	editorResult = undefined;
+	confirmImpl = async () => false;
 	lastRecapPrompt = "";
 	lastRecapOptions = {};
 	editorImpl = async (_title, prefill) => editorResult ?? prefill;
@@ -345,7 +348,7 @@ test("/recap-view preserves same-title task IDs when only the heading changes", 
 	];
 	const stale = { get: () => false };
 	const { pi } = boot(stale);
-	editorResult = "○ 更新会话回顾\n├─ 1.同名任务 ◐\n└─ 2.同名任务 ✓";
+	editorImpl = async (_title, prefill) => prefill.replace("○ 原会话回顾", "○ 更新会话回顾");
 	await pi.commands["recap-view"]("", makeCtx(stale));
 	const saved = pi.appended.filter((entry) => entry.customType === "session-recap-title:result").at(-1)?.data;
 	expect(saved).toMatchObject({ title: "更新会话回顾", tasks });
@@ -363,7 +366,16 @@ async function saveEditedTaskFlow(tasks: SavedTask[], editedTasks: SavedTask[]) 
 	];
 	const stale = { get: () => false };
 	const { pi } = boot(stale);
-	editorResult = formatTaskFlow("更新任务回顾", editedTasks);
+	const normalized = assignTaskIds(tasks, [], true);
+	const used = new Set<number>();
+	const edited = editedTasks.map((task) => {
+		let index = tasks.findIndex((old, i) => !used.has(i) && old.id === task.id && old.status === task.status);
+		if (index < 0) index = tasks.findIndex((old, i) => !used.has(i) && old.id === task.id);
+		if (index < 0) return { ...task, id: undefined };
+		used.add(index);
+		return { ...task, id: normalized[index].id };
+	});
+	editorResult = taggedFlow("更新任务回顾", edited);
 	await pi.commands["recap-view"]("", makeCtx(stale));
 	const saved = pi.appended.filter((entry) => entry.customType === "session-recap-title:result").at(-1)?.data as { tasks?: SavedTask[] };
 	await pi.handlers["session_shutdown"]({}, makeCtx(stale));
@@ -523,7 +535,7 @@ test("/recap-view preserves legacy IDs and literal suffixes after an empty cover
 	const stale = { get: () => false };
 	const { pi } = boot(stale);
 	const edited = [{ ...tasks[0], title: "同名任务（进行中）已修改" }, tasks[1]];
-	editorResult = formatTaskFlow("更新任务回顾", edited);
+	editorResult = taggedFlow("更新任务回顾", edited);
 	await pi.commands["recap-view"]("", makeCtx(stale));
 	const saved = pi.appended.filter((entry) => entry.customType === "session-recap-title:result").at(-1)?.data;
 	expect(saved).toMatchObject({ tasks: edited, revision: 3, parentRevision: 2, coverageEndEntryId: "e2" });
@@ -544,7 +556,7 @@ test("manual /recap editing preserves literal suffixes and repeated task IDs", a
 	});
 	const stale = { get: () => false };
 	const { pi } = boot(stale);
-	editorResult = formatTaskFlow("更新任务回顾", [
+	editorResult = taggedFlow("更新任务回顾", [
 		{ title: "新增任务", status: "paused" },
 		{ ...tasks[0], title: "同名任务（进行中）已修改" },
 		tasks[1],
@@ -577,7 +589,7 @@ test("/recap-view reserves existing IDs when inserting a task before them", asyn
 	];
 	const stale = { get: () => false };
 	const { pi } = boot(stale);
-	editorResult = "○ 会话任务回顾\n├─ 1.新增任务 C ◐\n├─ 2.任务 A ◐\n└─ 3.任务 B ✓";
+	editorResult = `○ 会话任务回顾\n├─ 1.新增任务 C ◐\n├─ 2.任务 A ◐ ${identityMarker("stable-a")}\n└─ 3.任务 B ✓ ${identityMarker("stable-b")}`;
 	await pi.commands["recap-view"]("", makeCtx(stale));
 	const saved = pi.appended.filter((entry) => entry.customType === "session-recap-title:result").at(-1)?.data;
 	expect(saved).toMatchObject({ tasks: [
@@ -609,7 +621,9 @@ test("/recap-view honors explicit task deletion", async () => {
 	];
 	const stale = { get: () => false };
 	const { pi } = boot(stale);
-	editorResult = "○ Reader 项目：编辑任务流转\n• 任务流转：\n└─ 1.保留任务 ◐";
+	editorImpl = async (_title, prefill) => prefill.split("\n").slice(0, 2).join("\n")
+		.replace("○ Reader 项目：全局 Recap", "○ Reader 项目：编辑任务流转")
+		.replace("├─ 1.旧任务", "└─ 1.保留任务");
 	await pi.commands["recap-view"]("", makeCtx(stale));
 	const resultEntries = pi.appended.filter((entry) => entry.customType === "session-recap-title:result");
 	expect(resultEntries).toHaveLength(1);
@@ -983,10 +997,11 @@ function identityMarker(id: string): string {
 	return `⟦id:${Buffer.from(id).toString("base64url")}⟧`;
 }
 
-function taggedFlow(title: string, tasks: SavedTask[]): string {
-	return formatTaskFlow(title, tasks).split("\n").map((line, index) =>
-		index === 0 ? line : `${line} ${identityMarker(tasks[index - 1].id)}`,
-	).join("\n");
+function taggedFlow(title: string, tasks: Array<Omit<SavedTask, "id"> & { id?: string }>): string {
+	return formatTaskFlow(title, tasks).split("\n").map((line, index) => {
+		const id = tasks[index - 1]?.id;
+		return id ? `${line} ${identityMarker(id)}` : line;
+	}).join("\n");
 }
 
 const identityTasks: SavedTask[] = [
@@ -1031,6 +1046,37 @@ test.each(["recap-view", "recap"])("/%s preserves marked IDs through reorder, de
 	const updated = next.pi.appended.filter((entry) => entry.customType === "session-recap-title:result").at(-1)?.data as { tasks: SavedTask[] };
 	expect(updated.tasks).toEqual([identityTasks[2], { id: "a", title: "A 已完成", status: "completed" }]);
 	await next.pi.handlers["session_shutdown"]({}, makeCtx(stale));
+});
+
+test("every nonempty reorder and deletion retains the selected marked identities", async () => {
+	const visit = async (remaining: SavedTask[], selected: SavedTask[]): Promise<void> => {
+		if (selected.length) expect(await saveEditedTaskFlow(identityTasks, selected)).toEqual(selected);
+		for (let index = 0; index < remaining.length; index++) {
+			await visit(remaining.filter((_task, i) => i !== index), [...selected, remaining[index]]);
+		}
+	};
+	await visit(identityTasks, []);
+});
+
+test.each([false, true])("deletion combined with unmarked additions requires confirmation (%s)", async (approved: boolean) => {
+	identityBaseline();
+	const stale = { get: () => false };
+	const { pi } = boot(stale);
+	let prompt = "";
+	confirmImpl = async (_title, message) => { prompt = message; return approved; };
+	editorResult = taggedFlow("任务流转回顾", [identityTasks[0], identityTasks[2], identityTasks[3], { title: "新增任务", status: "active" }]);
+	await pi.commands["recap-view"]("", makeCtx(stale));
+	const results = pi.appended.filter((entry) => entry.customType === "session-recap-title:result");
+	expect(prompt).toContain("删除 1 个原任务");
+	expect(prompt).toContain("新增 1 个无标记任务");
+	expect(results).toHaveLength(approved ? 1 : 0);
+	if (approved) {
+		const tasks = (results[0].data as { tasks: SavedTask[] }).tasks;
+		expect(tasks.slice(0, 3)).toEqual([identityTasks[0], identityTasks[2], identityTasks[3]]);
+		expect(tasks[3].id).toMatch(/^task-h[0-9a-f]{16}$/);
+		expect(identityTasks.some((task) => task.id === tasks[3].id)).toBe(false);
+	}
+	await pi.handlers["session_shutdown"]({}, makeCtx(stale));
 });
 
 test.each([

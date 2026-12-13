@@ -792,7 +792,7 @@ export function formatTaskFlow(title: string, tasks: RecapTask[]): string {
 function parseTaskFlowText(text: string, strict = false): { title: string; tasks: RecapTask[] } | undefined {
 	const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
 	const headings = lines.filter((line) => line.startsWith("○ "));
-	if (headings.length !== 1) return undefined;
+	if (headings.length === 0 || (strict && headings.length !== 1)) return undefined;
 	const title = normalizeTitle(headings[0].slice(2));
 	if (!title) return undefined;
 
@@ -1138,7 +1138,7 @@ function parseRecapResultDetailed(text: string, fallbackTitle?: string, fallback
 		for (const raw of rawTasks) {
 			if (!raw || typeof raw !== "object" || Array.isArray(raw)) { valid = false; break; }
 			const item = raw as Record<string, unknown>;
-			if (item.status !== undefined && !["active", "completed", "paused", "blocked"].includes(String(item.status))) { valid = false; break; }
+			if ((payload.tasks !== undefined || item.status !== undefined) && !["active", "completed", "paused", "blocked"].includes(String(item.status))) { valid = false; break; }
 			if (item.id !== undefined && (typeof item.id !== "string" || !item.id.trim() || item.id.length > 80)) { valid = false; break; }
 			const task = normalizeTask(item);
 			if (!task || (task.id && ids.has(task.id))) { valid = false; break; }
