@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.5
+
+- Ignore empty coverage markers when loading the latest displayable Recap while still advancing the coverage boundary.
+- Reuse stable task identities when model output falls back to positional IDs such as `task-1`.
+
 ## 1.0.4
 
 - Process long Recap backlogs in complete contiguous windows so coverage never skips the middle of a conversation.
