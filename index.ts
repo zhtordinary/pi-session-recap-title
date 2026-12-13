@@ -919,8 +919,8 @@ function isWeakTaskId(id: string | undefined): boolean {
 export function mergeTaskFlow(previous: RecapTask[], proposed: RecapTask[]): RecapTask[] {
 	if (previous.length === 0) return proposed;
 	const used = new Set<number>();
-	const merged = previous.map((task) => {
-		const index = proposed.findIndex((candidate, candidateIndex) => {
+	const merged = previous.map((task, taskIndex) => {
+		let index = proposed.findIndex((candidate, candidateIndex) => {
 			if (used.has(candidateIndex)) return false;
 			if (task.title === candidate.title) return true;
 			return Boolean(
@@ -931,6 +931,14 @@ export function mergeTaskFlow(previous: RecapTask[], proposed: RecapTask[]): Rec
 				!isWeakTaskId(candidate.id),
 			);
 		});
+		// Weak IDs from pre-1.0.4 model output are positional placeholders. If
+		// the model returned the complete task list, align an explicit weak ID
+		// with the canonical task at the same position; an omitted id remains a
+		// new task and receives a new stable ID below.
+		if (index < 0 && proposed.length >= previous.length && !isWeakTaskId(task.id)) {
+			const candidate = proposed[taskIndex];
+			if (candidate?.id && !used.has(taskIndex) && isWeakTaskId(candidate.id)) index = taskIndex;
+		}
 		if (index < 0) return task;
 		used.add(index);
 		return { ...task, ...proposed[index], ...(task.id ? { id: task.id } : {}) };
@@ -1121,7 +1129,7 @@ export function buildRecapPrompt(transcript: string, previousRecap?: RecapResult
 		"- previous-recap 是基线。先原样保留其中仍有效的任务，再根据 conversation-delta 更新；不要从零重写，不要因为新增一句话删除旧任务。\n" +
 		"- tasks 按任务第一次出现的顺序排列；有几个任务就返回几个，不能为了完整而补充不存在的任务。\n" +
 		"- 同一个可独立验收的交付物的细化、修复、验证、继续处理属于同一个任务；同一项目中的另一个独立交付物、阶段或明确的新用户目标要新增节点。不要把整个项目压成一个总任务。\n" +
-		"- 保留上一版 tasks[].id；没有 id 时按顺序补一个稳定 id。task-1、task-2 或纯数字属于位置占位 ID，不要把它们当作跨 Recap 的身份；新增节点不要复用已有占位 ID。无法可靠判断时宁可省略 id，由程序分配。\n" +
+		"- 保留上一版 tasks[].id；已有任务改名或变更状态时必须原样复用旧 id。新任务不要写 task-1、task-2 或纯数字这类位置占位 ID；无法可靠判断时省略 id，由程序分配稳定 ID。\n" +
 		"- 每个任务只包含 id、title、status；title 是一行具体的任务流转节点，写清楚做了什么，不写背景、决定、阻塞说明或下一步清单。status 只能是 active、completed、paused、blocked。没有明确完成证据时保持 active。\n" +
 		"- 如果 previous-recap 没有任务且 conversation-delta 也没有可确认任务，返回 {\"title\":\"\",\"tasks\":[]}；这表示没有可显示的任务，不要编造任务。\n" +
 		"- 你只返回维护数据；程序会固定渲染为“○ 标题”下一行起用“├─/└─ 序号.任务”，并追加 rpiv-todo 对齐的状态符号（active=◐、completed=✓、paused=○、blocked=✗）。不要自己返回 recap 字符串或其他排版。\n" +
@@ -1295,36 +1303,62 @@ function readLatestManualTitle(ctx: ExtensionContext): string | undefined {
 }
 
 function readLatestSavedRecap(ctx: ExtensionContext): RecapResult | undefined {
+	let latestCoverageMarker: RecapResult | undefined;
 	for (const entry of [...(ctx.sessionManager.getBranch() as Entry[])].reverse()) {
 		if (entry.type !== "custom" || entry.customType !== RECAP_ENTRY) continue;
 		const data = entry.data as SavedRecapEntry | undefined;
 		if (typeof data?.recap !== "string") continue;
 		const rawRecap = data.recap.trim();
-		const coverageMarker = typeof data.coverageEndEntryId === "string" && Boolean(data.coverageEndEntryId);
-		if (!rawRecap && !coverageMarker) continue;
-		const parsed = rawRecap ? parseTaskFlowText(rawRecap) : undefined;
+		const coverageEndEntryId = typeof data.coverageEndEntryId === "string" && data.coverageEndEntryId ? data.coverageEndEntryId : undefined;
+		if (!rawRecap) {
+			if (coverageEndEntryId && !latestCoverageMarker) {
+				const markerTasks = assignTaskIds(normalizeTasks(data.tasks));
+				const markerTitle = typeof data.title === "string" ? normalizeTitle(data.title) : "";
+				const markerRevision = typeof data.revision === "number" && Number.isSafeInteger(data.revision) ? data.revision : undefined;
+				const markerParentRevision = typeof data.parentRevision === "number" && Number.isSafeInteger(data.parentRevision) ? data.parentRevision : undefined;
+				latestCoverageMarker = {
+					recap: "",
+					...(markerTitle ? { title: markerTitle } : {}),
+					...(markerTasks.length ? { tasks: markerTasks } : {}),
+					...(typeof data.stateKey === "string" && data.stateKey ? { stateKey: data.stateKey } : {}),
+					...(typeof data.completedAt === "number" && Number.isFinite(data.completedAt) ? { completedAt: data.completedAt } : {}),
+					...(markerRevision !== undefined ? { revision: markerRevision } : {}),
+					...(markerParentRevision !== undefined ? { parentRevision: markerParentRevision } : {}),
+					coverageEndEntryId,
+				};
+			}
+			continue;
+		}
+
+		const parsed = parseTaskFlowText(rawRecap);
 		const parsedTasks = normalizeTasks(data.tasks);
 		const tasks = assignTaskIds(parsedTasks.length > 0 ? parsedTasks : parsed?.tasks ?? []);
 		const savedTitle = typeof data.title === "string" ? normalizeTitle(data.title) : "";
 		const title = savedTitle || parsed?.title || "";
 		const usage = normalizeUsage(data.usage);
-		const revision = typeof data.revision === "number" && Number.isSafeInteger(data.revision) ? data.revision : undefined;
-		const parentRevision = typeof data.parentRevision === "number" && Number.isSafeInteger(data.parentRevision) ? data.parentRevision : undefined;
-		const coverageEndEntryId = typeof data.coverageEndEntryId === "string" && data.coverageEndEntryId ? data.coverageEndEntryId : undefined;
-		const recap = rawRecap ? (title && tasks.length > 0 ? formatTaskFlow(title, tasks) : rawRecap) : "";
+		const revision = latestCoverageMarker?.revision
+			?? (typeof data.revision === "number" && Number.isSafeInteger(data.revision) ? data.revision : undefined);
+		const parentRevision = latestCoverageMarker?.parentRevision
+			?? (typeof data.parentRevision === "number" && Number.isSafeInteger(data.parentRevision) ? data.parentRevision : undefined);
+		const effectiveCoverageEndEntryId = latestCoverageMarker?.coverageEndEntryId ?? coverageEndEntryId;
+		const recap = title && tasks.length > 0 ? formatTaskFlow(title, tasks) : rawRecap;
 		return {
 			recap,
 			...(title ? { title } : {}),
 			...(tasks.length ? { tasks } : {}),
-			...(typeof data.stateKey === "string" && data.stateKey ? { stateKey: data.stateKey } : {}),
-			...(typeof data.completedAt === "number" && Number.isFinite(data.completedAt) ? { completedAt: data.completedAt } : {}),
+			...(latestCoverageMarker?.stateKey
+				? { stateKey: latestCoverageMarker.stateKey }
+				: typeof data.stateKey === "string" && data.stateKey ? { stateKey: data.stateKey } : {}),
+			...(latestCoverageMarker?.completedAt !== undefined
+				? { completedAt: latestCoverageMarker.completedAt }
+				: typeof data.completedAt === "number" && Number.isFinite(data.completedAt) ? { completedAt: data.completedAt } : {}),
 			...(revision !== undefined ? { revision } : {}),
 			...(parentRevision !== undefined ? { parentRevision } : {}),
-			...(coverageEndEntryId ? { coverageEndEntryId } : {}),
+			...(effectiveCoverageEndEntryId ? { coverageEndEntryId: effectiveCoverageEndEntryId } : {}),
 			...(usage ? { usage } : {}),
 		};
 	}
-	return undefined;
+	return latestCoverageMarker;
 }
 
 function editedRecapFields(text: string, previousTasks: RecapTask[] = []): { recap: string; title?: string; tasks?: RecapTask[] } {

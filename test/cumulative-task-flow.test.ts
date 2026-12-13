@@ -28,11 +28,11 @@ const EXAMPLE_RECAPS = [
 	},
 	{
 		title: "AI Hub统计审计：评审整改方案并确认混合修复方向",
-		tasks: [{ id: "task-1", title: "AI Hub统计审计：评审整改方案并确认混合修复方向", status: "active" }],
+		tasks: [{ title: "AI Hub统计审计：评审整改方案并确认混合修复方向", status: "active" }],
 	},
 	{
 		title: "AI Hub三页面统计审计：对比差异并修正各页逻辑",
-		tasks: [{ id: "task-1", title: "AI Hub三页面统计审计：对比差异并修正各页逻辑", status: "active" }],
+		tasks: [{ title: "AI Hub三页面统计审计：对比差异并修正各页逻辑", status: "active" }],
 	},
 ];
 
@@ -66,6 +66,12 @@ test("assigns stable non-positional IDs to new tasks", () => {
 	const repeated = assignTaskIds([{ title: "修复消息乱序", status: "completed" }]);
 	expect(first[0].id).toMatch(/^task-[0-9a-f]{16}$/);
 	expect(repeated[0].id).toBe(first[0].id);
+});
+
+test("maps a weak model ID to the canonical task at the same position", () => {
+	const previous = assignTaskIds([{ id: "task-1", title: "修复消息乱序", status: "active" }]);
+	const merged = mergeTaskFlow(previous, [{ id: "task-1", title: "修复恢复后消息乱序", status: "completed" }]);
+	expect(merged).toEqual([{ id: previous[0].id, title: "修复恢复后消息乱序", status: "completed" }]);
 });
 
 test("still updates a task when model supplies a strong stable ID", () => {

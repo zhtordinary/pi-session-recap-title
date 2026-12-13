@@ -693,6 +693,47 @@ test("manual rename after auto title is not overwritten by later recap", async (
 	expect(currentSessionName).toBe("用户自定义标题");
 });
 
+test("empty coverage markers keep the prior non-empty Recap as baseline", async () => {
+	sessionNames.length = 0;
+	recapCalls = 0;
+	const oldTitle = "旧任务标题";
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "旧任务" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "旧任务已经完成并确认结果正常。" } },
+		{
+			id: "r1",
+			type: "custom",
+			customType: "session-recap-title:result",
+			data: {
+				recap: `○ ${oldTitle}\\n└─ 1.旧任务 ✓`,
+				title: oldTitle,
+				tasks: [{ id: "old-task", title: "旧任务", status: "completed" }],
+				revision: 1,
+				coverageEndEntryId: "a1",
+			},
+		},
+		{ id: "u2", type: "message", message: { role: "user", content: "新任务" } },
+		{ id: "a2", type: "message", message: { role: "assistant", content: "新任务也已经处理完成并确认结果正常，已经核对保存结果并确认没有遗漏。" } },
+		{
+			id: "r2",
+			type: "custom",
+			customType: "session-recap-title:result",
+			data: { recap: "", title: "", tasks: [], revision: 2, coverageEndEntryId: "a2" },
+		},
+	];
+	recapSimpleImpl = async () => ({
+		content: [{ type: "text", text: JSON.stringify({ title: oldTitle, tasks: [{ id: "new-task", title: "新任务", status: "completed" }] }) }],
+		stopReason: "end",
+	});
+	const { commands, handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	await commands["recap"]("", ctx);
+	expect(lastRecapPrompt).toContain('"title": "旧任务标题"');
+	expect(lastRecapPrompt).toContain('"title": "旧任务"');
+	expect(lastRecapPrompt).toContain("新任务");
+	await handlers["session_shutdown"]({}, ctx);
+});
+
 test("long Recap input is processed in contiguous saved windows", async () => {
 	sessionNames.length = 0;
 	recapCalls = 0;
