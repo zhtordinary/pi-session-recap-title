@@ -49,6 +49,7 @@
 import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { Buffer } from "node:buffer";
 import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -788,18 +789,20 @@ export function formatTaskFlow(title: string, tasks: RecapTask[]): string {
 	return [`○ ${normalizedTitle}`, ...taskLines].join("\n");
 }
 
-function parseTaskFlowText(text: string): { title: string; tasks: RecapTask[] } | undefined {
+function parseTaskFlowText(text: string, strict = false): { title: string; tasks: RecapTask[] } | undefined {
 	const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-	const titleLine = lines.find((line) => line.startsWith("○ "));
-	if (!titleLine) return undefined;
-	const title = normalizeTitle(titleLine.slice(2));
+	const headings = lines.filter((line) => line.startsWith("○ "));
+	if (headings.length !== 1) return undefined;
+	const title = normalizeTitle(headings[0].slice(2));
 	if (!title) return undefined;
 
 	const tasks: RecapTask[] = [];
 	for (const line of lines) {
+		if (line === headings[0] || /^•\s*任务流转[：:]?$/u.test(line)) continue;
 		const match = line.match(/^(?:├─|└─)\s*\d+\.\s*(.+)$/u);
-		if (!match) continue;
+		if (!match) { if (strict) return undefined; continue; }
 		let taskTitle = match[1].trim();
+		if (strict && /^(?:✓|◐|○|✗|!|…)$/u.test(taskTitle)) return undefined;
 		let status: RecapTaskStatus = "active";
 		const marker = taskTitle.match(/\s+(✓|◐|○|✗|!|…)$/u)?.[1];
 		if (marker) {
@@ -811,7 +814,8 @@ function parseTaskFlowText(text: string): { title: string; tasks: RecapTask[] } 
 			status = legacyStatus === "已完成" ? "completed" : legacyStatus === "已暂停" ? "paused" : legacyStatus === "受阻" || legacyStatus === "阻塞" ? "blocked" : "active";
 			taskTitle = taskTitle.slice(0, -legacyStatus.length - 2).trim();
 		}
-		if (taskTitle) tasks.push({ title: taskTitle.slice(0, MAX_TASK_TITLE_CHARS), status });
+		if (!taskTitle) { if (strict) return undefined; continue; }
+		tasks.push({ title: taskTitle.slice(0, MAX_TASK_TITLE_CHARS), status });
 	}
 	return tasks.length > 0 ? { title, tasks } : undefined;
 }
@@ -931,60 +935,75 @@ export function mergeTaskFlow(previous: RecapTask[], proposed: RecapTask[]): Rec
 	if (previous.length === 0) return proposed;
 	const matches = previous.map(() => -1);
 	const used = new Set<number>();
-	const match = (predicate: (task: RecapTask, candidate: RecapTask, taskIndex: number) => boolean) => {
-		previous.forEach((task, taskIndex) => {
-			if (matches[taskIndex] >= 0) return;
-			const index = proposed.findIndex((candidate, candidateIndex) =>
-				!used.has(candidateIndex) && predicate(task, candidate, taskIndex));
-			if (index < 0) return;
-			matches[taskIndex] = index;
-			used.add(index);
-		});
+	const byId = new Map(previous.flatMap((task, index) => isStoredStableTaskId(task.id) ? [[task.id!, index] as const] : []));
+	const pair = (oldIndex: number | undefined, newIndex: number) => {
+		if (oldIndex === undefined || matches[oldIndex] !== -1 || used.has(newIndex)) return;
+		matches[oldIndex] = newIndex;
+		used.add(newIndex);
 	};
-	match((task, candidate) => isStoredStableTaskId(task.id) && task.id === candidate.id);
-	match((task, candidate, taskIndex) => task.title === candidate.title && weakTaskPosition(candidate.id) === taskIndex);
-	match((task, candidate) => task.title === candidate.title);
-	// shortcut: weak positions cannot distinguish a rename from a new task; use stable IDs for unambiguous matching.
-	match((_task, candidate, taskIndex) => weakTaskPosition(candidate.id) === taskIndex
-		&& !previous.some((task, index) => task.title === candidate.title
-			&& (matches[index] < 0 || proposed[matches[index]].title === candidate.title)));
-	const merged = previous.map((task, taskIndex) => {
-		const index = matches[taskIndex];
-		return index < 0 ? task : { ...task, ...proposed[index], ...(task.id ? { id: task.id } : {}) };
+	proposed.forEach((task, index) => pair(task.id ? byId.get(task.id) : undefined, index));
+	proposed.forEach((task, index) => {
+		const position = weakTaskPosition(task.id);
+		if (position !== undefined && previous[position]?.title === task.title) pair(position, index);
 	});
+	const groups = new Map<string, number[]>();
+	previous.forEach((task, index) => {
+		if (matches[index] !== -1) return;
+		const group = groups.get(task.title) ?? [];
+		group.push(index);
+		groups.set(task.title, group);
+	});
+	const eligible = (task: RecapTask) => !task.id || isWeakTaskId(task.id);
+	const demand = new Map<string, number>();
+	proposed.forEach((task, index) => {
+		if (!used.has(index) && eligible(task)) demand.set(task.title, (demand.get(task.title) ?? 0) + 1);
+	});
+	const reserved = new Set<number>();
+	const spare = new Map([...groups].map(([title, indexes]) => [title, Math.max(0, indexes.length - (demand.get(title) ?? 0))]));
+	proposed.forEach((task, index) => {
+		if (used.has(index) || !task.id || !isWeakTaskId(task.id) || groups.has(task.title)) return;
+		const position = weakTaskPosition(task.id);
+		const old = position === undefined ? undefined : previous[position];
+		if (position === undefined || !old || matches[position] !== -1 || reserved.has(position) || !(spare.get(old.title) ?? 0)) return;
+		reserved.add(position);
+		spare.set(old.title, spare.get(old.title)! - 1);
+	});
+	const cursors = new Map<string, number>();
+	proposed.forEach((task, index) => {
+		if (used.has(index) || !eligible(task)) return;
+		const group = groups.get(task.title);
+		if (!group) return;
+		let cursor = cursors.get(task.title) ?? 0;
+		while (cursor < group.length && (reserved.has(group[cursor]) || matches[group[cursor]] !== -1)) cursor++;
+		if (cursor < group.length) pair(group[cursor++], index);
+		cursors.set(task.title, cursor);
+	});
+	// shortcut: a weak position cannot distinguish a rename from a new task; use a stable ID for certainty.
+	proposed.forEach((task, index) => {
+		if (!used.has(index) && task.id && isWeakTaskId(task.id)) pair(weakTaskPosition(task.id), index);
+	});
+	const merged = previous.map((task, index) => matches[index] < 0 ? task : { ...task, ...proposed[matches[index]], ...(task.id ? { id: task.id } : {}) });
 	return [...merged, ...proposed.filter((_task, index) => !used.has(index))];
 }
 
 export function assignTaskIds(tasks: RecapTask[], previous: RecapTask[] = [], fromSaved = false): RecapTask[] {
-	const assigned: Array<string | undefined> = tasks.map(() => undefined);
 	const used = new Set<string>();
-	const previousIds = new Set(previous.map((task) => task.id));
-	const reusable = (id: string | undefined): id is string => Boolean(id && (
-		!isWeakTaskId(id) || (LEGACY_NUMERIC_HASH_ID_PATTERN.test(id) && (fromSaved || previousIds.has(id)))
-	));
-	const reserve = (index: number, id: string | undefined) => {
-		if (!reusable(id) || used.has(id)) return;
-		assigned[index] = id;
+	const previousIds = new Set(previous.flatMap((task) => task.id ? [task.id] : []));
+	const assigned = tasks.map((task) => {
+		const id = task.id;
+		if (!id || used.has(id) || (isWeakTaskId(id) && !(LEGACY_NUMERIC_HASH_ID_PATTERN.test(id) && (fromSaved || previousIds.has(id))))) return undefined;
 		used.add(id);
-	};
-	tasks.forEach((task, index) => reserve(index, task.id));
-	tasks.forEach((task, index) => {
-		if (assigned[index]) return;
-		const match = previous.find((old) => old.title === task.title && reusable(old.id) && !used.has(old.id));
-		reserve(index, match?.id);
-	});
-	tasks.forEach((_task, index) => {
-		if (!assigned[index]) reserve(index, previous[index]?.id);
-	});
-	const generatedId = (title: string): string => {
-		const base = `task-h${createHash("sha256").update(title.trim()).digest("hex").slice(0, 16)}`;
-		let id = base;
-		let suffix = 2;
-		while (used.has(id)) id = `${base}-${suffix++}`;
 		return id;
-	};
+	});
+	const suffixes = new Map<string, number>();
 	return tasks.map((task, index) => {
-		const id = assigned[index] ?? generatedId(task.title);
+		if (assigned[index]) return { ...task, id: assigned[index] };
+		const input = fromSaved ? task.title.trim() : randomUUID();
+		const base = `task-h${createHash("sha256").update(input).digest("hex").slice(0, 16)}`;
+		let id = base;
+		let suffix = suffixes.get(base) ?? 2;
+		while (used.has(id) || previousIds.has(id)) id = `${base}-${suffix++}`;
+		suffixes.set(base, suffix);
 		used.add(id);
 		return { ...task, id };
 	});
@@ -1080,15 +1099,11 @@ function parseRecapResultDetailed(text: string, fallbackTitle?: string, fallback
 	if (!normalized) return { reason: "empty-text" };
 	const baseline = normalizeTitle(fallbackTitle ?? "");
 	const parseRenderedFlow = (rendered: string): RecapResult | undefined => {
-		const flow = parseTaskFlowText(rendered);
+		const flow = parseTaskFlowText(rendered, true);
 		if (!flow) return undefined;
 		const title = baseline || flow.title;
 		return { recap: formatTaskFlow(title, flow.tasks), title, tasks: flow.tasks };
 	};
-
-	// Models may wrap JSON in a fenced block, add a short preamble, or emit the
-	// already-rendered task flow. All accepted forms still pass the same field
-	// and title/task validation below.
 	const candidates = [normalized];
 	const fenced = normalized.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1]?.trim();
 	if (fenced) candidates.push(fenced);
@@ -1098,36 +1113,40 @@ function parseRecapResultDetailed(text: string, fallbackTitle?: string, fallback
 
 	let parsedJson = false;
 	for (const candidate of [...new Set(candidates)]) {
-		try {
-			const value = JSON.parse(candidate) as RecapPayload & { titleChange?: unknown };
-			parsedJson = true;
-			const payload = value && typeof value === "object" ? value : undefined;
-			const rawTasks = payload?.tasks;
-			const canRename = !baseline || payload?.titleChange === "scope" || payload?.titleChange === "clarify";
-			const candidateTitle = canRename && typeof payload?.title === "string" ? normalizeTitle(payload.title) : "";
-			const title = candidateTitle || baseline;
-			const tasks = normalizeTasks(rawTasks);
-			const legacyTask = normalizeTask(payload?.currentTask);
-			const flow = tasks.length > 0 ? tasks : legacyTask ? [legacyTask] : fallbackTasks;
-			const recap = title && flow.length > 0 ? formatTaskFlow(title, flow) : "";
-			if (recap) return { result: { recap, title, tasks: flow }, reason: "ok" };
-
-			if (typeof payload?.recap === "string") {
-				const result = parseRenderedFlow(payload.recap);
-				if (result) return { result, reason: "ok" };
-			}
-
-			// An explicit empty task array is a valid no-op. It is common on the
-			// first recap, when the conversation has a title but no task yet.
-			// Preserve prior tasks above; only the empty baseline is silent.
-			if (Array.isArray(rawTasks) && rawTasks.length === 0 && !legacyTask && fallbackTasks.length === 0) {
-				return { noTask: true, reason: "no-task" };
-			}
-		} catch {
-			// Try next candidate; caller reports the bounded parse category.
+		let value: unknown;
+		try { value = JSON.parse(candidate); } catch { continue; }
+		parsedJson = true;
+		if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+		const payload = value as RecapPayload & { titleChange?: unknown };
+		const canRename = !baseline || payload.titleChange === "scope" || payload.titleChange === "clarify";
+		const title = (canRename && typeof payload.title === "string" ? normalizeTitle(payload.title) : "") || baseline;
+		if (payload.tasks === undefined && payload.currentTask === undefined && typeof payload.recap === "string") {
+			const result = parseRenderedFlow(payload.recap);
+			if (result) return { result, reason: "ok" };
+			continue;
 		}
+		const rawTasks = payload.tasks === undefined && payload.currentTask !== undefined ? [payload.currentTask] : payload.tasks;
+		if (!Array.isArray(rawTasks)) continue;
+		if (rawTasks.length === 0) {
+			if (fallbackTasks.length === 0) return { noTask: true, reason: "no-task" };
+			if (title) return { result: { recap: formatTaskFlow(title, fallbackTasks), title, tasks: fallbackTasks }, reason: "ok" };
+			continue;
+		}
+		const ids = new Set<string>();
+		const tasks: RecapTask[] = [];
+		let valid = true;
+		for (const raw of rawTasks) {
+			if (!raw || typeof raw !== "object" || Array.isArray(raw)) { valid = false; break; }
+			const item = raw as Record<string, unknown>;
+			if (item.status !== undefined && !["active", "completed", "paused", "blocked"].includes(String(item.status))) { valid = false; break; }
+			if (item.id !== undefined && (typeof item.id !== "string" || !item.id.trim() || item.id.length > 80)) { valid = false; break; }
+			const task = normalizeTask(item);
+			if (!task || (task.id && ids.has(task.id))) { valid = false; break; }
+			if (task.id) ids.add(task.id);
+			tasks.push(task);
+		}
+		if (valid && title) return { result: { recap: formatTaskFlow(title, tasks), title, tasks }, reason: "ok" };
 	}
-
 	const result = parseRenderedFlow(normalized);
 	if (result) return { result, reason: "ok" };
 	return { reason: parsedJson ? "invalid-fields" : "invalid-json" };
@@ -1383,111 +1402,46 @@ function readLatestSavedRecap(ctx: ExtensionContext): RecapResult | undefined {
 	return latestCoverageMarker;
 }
 
-function preserveEditedTaskIds(tasks: RecapTask[], previous: RecapTask[]): RecapTask[] {
-	const groupByTitle = (items: RecapTask[]) => {
-		const groups = new Map<string, number[]>();
-		items.forEach((item, index) => {
-			const indexes = groups.get(item.title) ?? [];
-			indexes.push(index);
-			groups.set(item.title, indexes);
-		});
-		return groups;
-	};
-	const assigned: Array<string | undefined> = tasks.map(() => undefined);
-	const usedPrevious = new Set<number>();
-	const usedTasks = new Set<number>();
-	const pair = (oldIndex: number, newIndex: number) => {
-		assigned[newIndex] = previous[oldIndex].id;
-		usedPrevious.add(oldIndex);
-		usedTasks.add(newIndex);
-	};
-	const taskGroups = groupByTitle(tasks);
-	for (const [title, oldIndexes] of groupByTitle(previous)) {
-		const newIndexes = taskGroups.get(title);
-		if (newIndexes && oldIndexes.length === newIndexes.length) {
-			oldIndexes.forEach((oldIndex, index) => pair(oldIndex, newIndexes[index]));
-		}
-	}
-
-	const oldIndexes = previous.map((_task, index) => index).filter((index) => !usedPrevious.has(index));
-	const newIndexes = tasks.map((_task, index) => index).filter((index) => !usedTasks.has(index));
-	const oldTitles = previous.map((task) => Array.from(task.title));
-	const newTitles = tasks.map((task) => Array.from(task.title));
-	const weight = 1 / (4 * (oldIndexes.length + newIndexes.length + 1));
-	const pairCost = (oldPosition: number, newPosition: number) => {
-		const oldIndex = oldIndexes[oldPosition];
-		const newIndex = newIndexes[newPosition];
-		const oldTask = previous[oldIndex];
-		const newTask = tasks[newIndex];
-		let difference = 0;
-		if (oldTask.title !== newTask.title) {
-			const oldTitle = oldTitles[oldIndex];
-			const newTitle = newTitles[newIndex];
-			const shortest = Math.min(oldTitle.length, newTitle.length);
-			let prefix = 0;
-			let suffix = 0;
-			while (prefix < shortest && oldTitle[prefix] === newTitle[prefix]) prefix++;
-			while (suffix < shortest - prefix && oldTitle[oldTitle.length - 1 - suffix] === newTitle[newTitle.length - 1 - suffix]) suffix++;
-			difference = (Math.max(oldTitle.length, newTitle.length) - prefix - suffix) / Math.max(oldTitle.length, newTitle.length);
-		}
-		return (oldTask.title === newTask.title ? 0 : 1) + weight * (difference + (oldTask.status === newTask.status ? 0 : 0.25));
-	};
-	const costs = (oldStart: number, oldEnd: number, newStart: number, newEnd: number, reverse = false) => {
-		const width = newEnd - newStart;
-		let before = Float64Array.from({ length: width + 1 }, (_value, index) => index);
-		let after = new Float64Array(width + 1);
-		for (let i = 0; i < oldEnd - oldStart; i++) {
-			after[0] = i + 1;
-			const oldPosition = reverse ? oldEnd - 1 - i : oldStart + i;
-			for (let j = 1; j <= width; j++) {
-				const newPosition = reverse ? newEnd - j : newStart + j - 1;
-				after[j] = Math.min(before[j] + 1, after[j - 1] + 1, before[j - 1] + pairCost(oldPosition, newPosition));
-			}
-			[before, after] = [after, before];
-		}
-		return before;
-	};
-	// shortcut: plain-text edits cannot distinguish every rename from delete-and-insert; use stable row IDs when available.
-	// Divide the alignment to avoid a quadratic-memory matrix for long recaps.
-	const align = (oldStart: number, oldEnd: number, newStart: number, newEnd: number): void => {
-		if (oldStart === oldEnd || newStart === newEnd) return;
-		if (oldEnd - oldStart === 1) {
-			let best = newStart;
-			for (let index = newStart + 1; index < newEnd; index++) {
-				if (pairCost(oldStart, index) < pairCost(oldStart, best)) best = index;
-			}
-			pair(oldIndexes[oldStart], newIndexes[best]);
-			return;
-		}
-		if (newEnd - newStart === 1) {
-			let best = oldStart;
-			for (let index = oldStart + 1; index < oldEnd; index++) {
-				if (pairCost(index, newStart) < pairCost(best, newStart)) best = index;
-			}
-			pair(oldIndexes[best], newIndexes[newStart]);
-			return;
-		}
-		const middle = Math.floor((oldStart + oldEnd) / 2);
-		const left = costs(oldStart, middle, newStart, newEnd);
-		const right = costs(middle, oldEnd, newStart, newEnd, true);
-		let split = 0;
-		let best = Number.POSITIVE_INFINITY;
-		for (let index = 0; index <= newEnd - newStart; index++) {
-			const score = left[index] + right[newEnd - newStart - index];
-			if (score < best) { best = score; split = index; }
-		}
-		align(oldStart, middle, newStart, newStart + split);
-		align(middle, oldEnd, newStart + split, newEnd);
-	};
-	align(0, oldIndexes.length, 0, newIndexes.length);
-	return tasks.map((task, index) => assigned[index] ? { ...task, id: assigned[index] } : task);
+function editableRecap(result: RecapResult): string {
+	const tasks = result.tasks ?? [];
+	if (!result.title || tasks.length === 0) return normalizeRecapLayout(result.recap);
+	return formatTaskFlow(result.title, tasks).split("\n").map((line, index) =>
+		index === 0 ? line : `${line} ⟦id:${Buffer.from(tasks[index - 1].id ?? "").toString("base64url")}⟧`,
+	).join("\n");
 }
 
-function editedRecapFields(text: string, previousTasks: RecapTask[] = []): { recap: string; title?: string; tasks?: RecapTask[] } {
-	const parsed = parseTaskFlowText(text.trim());
-	if (!parsed) return { recap: "" };
-	const tasks = assignTaskIds(preserveEditedTaskIds(parsed.tasks, previousTasks), previousTasks);
-	return { recap: formatTaskFlow(parsed.title, tasks), title: parsed.title, tasks };
+type EditedRecapFields = { recap: string; title?: string; tasks?: RecapTask[]; removed?: number; added?: number };
+
+function editedRecapFields(text: string, previousTasks: RecapTask[] = []): EditedRecapFields {
+	const identities = new Map(previousTasks.flatMap((task) => task.id ? [[Buffer.from(task.id).toString("base64url"), task.id] as const] : []));
+	const used = new Set<string>();
+	const rowIds: Array<string | undefined> = [];
+	const lines: string[] = [];
+	for (const line of text.trim().split(/\r?\n/)) {
+		if (!/^\s*(?:├─|└─)/u.test(line)) { lines.push(line); continue; }
+		const marker = line.match(/\s+⟦id:([A-Za-z0-9_-]+)⟧\s*$/u);
+		const id = marker ? identities.get(marker[1]) : undefined;
+		if ((marker && (!id || used.has(id))) || (!marker && line.includes("⟦id:"))) return { recap: "" };
+		if (id) used.add(id);
+		rowIds.push(id);
+		lines.push(marker ? line.slice(0, marker.index) : line);
+	}
+	const parsed = parseTaskFlowText(lines.join("\n"), true);
+	if (!parsed || parsed.tasks.length !== rowIds.length) return { recap: "" };
+	const tasks = assignTaskIds(parsed.tasks.map((task, index) => ({ ...task, ...(rowIds[index] ? { id: rowIds[index] } : {}) })), previousTasks);
+	return { recap: formatTaskFlow(parsed.title, tasks), title: parsed.title, tasks, removed: previousTasks.length - used.size, added: rowIds.filter((id) => !id).length };
+}
+
+async function confirmEditedRecap(ctx: ExtensionContext, fields: EditedRecapFields, signal: AbortSignal): Promise<boolean> {
+	if (!fields.removed || !fields.added) return true;
+	const deadline = AbortSignal.any([signal, AbortSignal.timeout(UI_REQUEST_TIMEOUT_MS)]);
+	const confirmed = await safeUi(() => awaitWithSignal(ctx.ui.confirm(
+		"确认任务身份变更",
+		`本次编辑删除 ${fields.removed} 个原任务，并新增 ${fields.added} 个无标记任务。原任务改名时请保留行尾标记。确认保存？`,
+		{ signal: deadline, timeout: UI_REQUEST_TIMEOUT_MS },
+	), deadline));
+	if (!confirmed) await safeUi(() => ctx.ui.notify("任务身份变更未确认，未保存", "warning"));
+	return confirmed === true;
 }
 
 /** Title-only generation from the first completed effective user turn and its final visible answer. */
@@ -1565,11 +1519,10 @@ function setRecapWidget(ctx: ExtensionContext, recap: string, _title?: string): 
 	void safeUi(() => ctx.ui.setWidget(WIDGET_KEY, body, { placement: "aboveEditor" }));
 }
 
-async function showRecap(ctx: ExtensionContext, recap: string, title?: string, signal?: AbortSignal): Promise<string | undefined> {
+async function showRecap(ctx: ExtensionContext, result: RecapResult, signal?: AbortSignal): Promise<string | undefined> {
 	if (!ctx.hasUI) return undefined;
-	const formattedRecap = normalizeRecapLayout(recap);
-	setRecapWidget(ctx, formattedRecap, title);
-	const heading = recapHeading(title);
+	setRecapWidget(ctx, normalizeRecapLayout(result.recap), result.title);
+	const heading = `${recapHeading(result.title)}（原任务保留行尾标记；新增不加标记）`;
 	// The editor result is the canonical user edit. The caller decides whether
 	// to append a new revision; closing/cancelling returns undefined.
 	const editorSignal = signal
@@ -1582,7 +1535,7 @@ async function showRecap(ctx: ExtensionContext, recap: string, title?: string, s
 		options?: { signal?: AbortSignal; timeout?: number },
 	) => Promise<string | undefined>;
 	const edited = await safeUi(() => awaitWithSignal(
-		editor(heading, formattedRecap, { signal: editorSignal, timeout: UI_REQUEST_TIMEOUT_MS }),
+		editor(heading, editableRecap(result), { signal: editorSignal, timeout: UI_REQUEST_TIMEOUT_MS }),
 		editorSignal,
 	));
 	return typeof edited === "string" ? edited.trim() : undefined;
@@ -2211,14 +2164,15 @@ export default function (pi: ExtensionAPI) {
 			}
 			await safeUi(() => ctx.ui.notify(generatedRecap.title ? `回顾已生成：${generatedRecap.title}` : "回顾已生成", "info"));
 			if (!automatic) {
-				const edited = await showRecap(ctx, generatedRecap.recap, generatedRecap.title, request.controller.signal);
-				if (edited !== undefined && edited !== generatedRecap.recap) {
+				const edited = await showRecap(ctx, generatedRecap, request.controller.signal);
+				if (edited !== undefined && edited !== editableRecap(generatedRecap)) {
 					if (!anchorMatchesCurrent(ctx, startAnchor)) return;
 					const fields = editedRecapFields(edited, generatedRecap.tasks);
 					if (!fields.recap) {
 						await safeUi(() => ctx.ui.notify("回顾格式无效，未保存", "warning"));
 						return;
 					}
+					if (!(await confirmEditedRecap(ctx, fields, request.controller.signal)) || requestCanceled(request) || !anchorMatchesCurrent(ctx, startAnchor)) return;
 					const editedSaved = appendSavedRecap(ctx, { ...generatedRecap, ...fields }, generatedRecap, true);
 					if (editedSaved.title) applyEditedTitle(editedSaved.title, generatedRecap.title);
 					await safeUi(() => ctx.ui.notify(editedSaved.title ? `回顾已保存：${editedSaved.title}` : "回顾已保存", "info"));
@@ -2432,7 +2386,7 @@ export default function (pi: ExtensionAPI) {
 	const editSavedRecap = async (ctx: ExtensionContext): Promise<void> => {
 		clearRetryTimer();
 		const saved = readLatestSavedRecap(ctx);
-		if (!saved) {
+		if (!saved?.recap) {
 			await safeUi(() => ctx.ui.notify("No saved recap available; run /recap first", "warning"));
 			return;
 		}
@@ -2447,14 +2401,15 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 		try {
-			const edited = await showRecap(ctx, saved.recap, saved.title, request.controller.signal);
+			const edited = await showRecap(ctx, saved, request.controller.signal);
 			if (requestCanceled(request) || !anchorMatchesCurrent(ctx, editAnchor)) return;
-			if (edited === undefined || edited === saved.recap) { request.completed = true; return; }
+			if (edited === undefined || edited === editableRecap(saved)) { request.completed = true; return; }
 			const fields = editedRecapFields(edited, saved.tasks);
 			if (!fields.recap) {
 				await safeUi(() => ctx.ui.notify("回顾格式无效，未保存", "warning"));
 				return;
 			}
+			if (!(await confirmEditedRecap(ctx, fields, request.controller.signal)) || requestCanceled(request) || !anchorMatchesCurrent(ctx, editAnchor)) return;
 			const next = appendSavedRecap(ctx, { ...saved, ...fields }, saved, true);
 			if (next.title) applyEditedTitle(next.title, saved.title);
 			request.completed = true;
