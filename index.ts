@@ -806,7 +806,7 @@ function parseTaskFlowText(text: string): { title: string; tasks: RecapTask[] } 
 			status = marker === "✓" ? "completed" : marker === "◐" ? "active" : marker === "○" || marker === "…" ? "paused" : "blocked";
 			taskTitle = taskTitle.slice(0, -marker.length).trim();
 		}
-		const legacyStatus = taskTitle.match(/\s*（(已完成|进行中|已暂停|受阻|阻塞)）$/u)?.[1];
+		const legacyStatus = marker ? undefined : taskTitle.match(/\s*（(已完成|进行中|已暂停|受阻|阻塞)）$/u)?.[1];
 		if (legacyStatus) {
 			status = legacyStatus === "已完成" ? "completed" : legacyStatus === "已暂停" ? "paused" : legacyStatus === "受阻" || legacyStatus === "阻塞" ? "blocked" : "active";
 			taskTitle = taskTitle.slice(0, -legacyStatus.length - 2).trim();
@@ -1383,10 +1383,110 @@ function readLatestSavedRecap(ctx: ExtensionContext): RecapResult | undefined {
 	return latestCoverageMarker;
 }
 
+function preserveEditedTaskIds(tasks: RecapTask[], previous: RecapTask[]): RecapTask[] {
+	const groupByTitle = (items: RecapTask[]) => {
+		const groups = new Map<string, number[]>();
+		items.forEach((item, index) => {
+			const indexes = groups.get(item.title) ?? [];
+			indexes.push(index);
+			groups.set(item.title, indexes);
+		});
+		return groups;
+	};
+	const assigned: Array<string | undefined> = tasks.map(() => undefined);
+	const usedPrevious = new Set<number>();
+	const usedTasks = new Set<number>();
+	const pair = (oldIndex: number, newIndex: number) => {
+		assigned[newIndex] = previous[oldIndex].id;
+		usedPrevious.add(oldIndex);
+		usedTasks.add(newIndex);
+	};
+	const taskGroups = groupByTitle(tasks);
+	for (const [title, oldIndexes] of groupByTitle(previous)) {
+		const newIndexes = taskGroups.get(title);
+		if (newIndexes && oldIndexes.length === newIndexes.length) {
+			oldIndexes.forEach((oldIndex, index) => pair(oldIndex, newIndexes[index]));
+		}
+	}
+
+	const oldIndexes = previous.map((_task, index) => index).filter((index) => !usedPrevious.has(index));
+	const newIndexes = tasks.map((_task, index) => index).filter((index) => !usedTasks.has(index));
+	const oldTitles = previous.map((task) => Array.from(task.title));
+	const newTitles = tasks.map((task) => Array.from(task.title));
+	const weight = 1 / (4 * (oldIndexes.length + newIndexes.length + 1));
+	const pairCost = (oldPosition: number, newPosition: number) => {
+		const oldIndex = oldIndexes[oldPosition];
+		const newIndex = newIndexes[newPosition];
+		const oldTask = previous[oldIndex];
+		const newTask = tasks[newIndex];
+		let difference = 0;
+		if (oldTask.title !== newTask.title) {
+			const oldTitle = oldTitles[oldIndex];
+			const newTitle = newTitles[newIndex];
+			const shortest = Math.min(oldTitle.length, newTitle.length);
+			let prefix = 0;
+			let suffix = 0;
+			while (prefix < shortest && oldTitle[prefix] === newTitle[prefix]) prefix++;
+			while (suffix < shortest - prefix && oldTitle[oldTitle.length - 1 - suffix] === newTitle[newTitle.length - 1 - suffix]) suffix++;
+			difference = (Math.max(oldTitle.length, newTitle.length) - prefix - suffix) / Math.max(oldTitle.length, newTitle.length);
+		}
+		return (oldTask.title === newTask.title ? 0 : 1) + weight * (difference + (oldTask.status === newTask.status ? 0 : 0.25));
+	};
+	const costs = (oldStart: number, oldEnd: number, newStart: number, newEnd: number, reverse = false) => {
+		const width = newEnd - newStart;
+		let before = Float64Array.from({ length: width + 1 }, (_value, index) => index);
+		let after = new Float64Array(width + 1);
+		for (let i = 0; i < oldEnd - oldStart; i++) {
+			after[0] = i + 1;
+			const oldPosition = reverse ? oldEnd - 1 - i : oldStart + i;
+			for (let j = 1; j <= width; j++) {
+				const newPosition = reverse ? newEnd - j : newStart + j - 1;
+				after[j] = Math.min(before[j] + 1, after[j - 1] + 1, before[j - 1] + pairCost(oldPosition, newPosition));
+			}
+			[before, after] = [after, before];
+		}
+		return before;
+	};
+	// shortcut: plain-text edits cannot distinguish every rename from delete-and-insert; use stable row IDs when available.
+	// Divide the alignment to avoid a quadratic-memory matrix for long recaps.
+	const align = (oldStart: number, oldEnd: number, newStart: number, newEnd: number): void => {
+		if (oldStart === oldEnd || newStart === newEnd) return;
+		if (oldEnd - oldStart === 1) {
+			let best = newStart;
+			for (let index = newStart + 1; index < newEnd; index++) {
+				if (pairCost(oldStart, index) < pairCost(oldStart, best)) best = index;
+			}
+			pair(oldIndexes[oldStart], newIndexes[best]);
+			return;
+		}
+		if (newEnd - newStart === 1) {
+			let best = oldStart;
+			for (let index = oldStart + 1; index < oldEnd; index++) {
+				if (pairCost(index, newStart) < pairCost(best, newStart)) best = index;
+			}
+			pair(oldIndexes[best], newIndexes[newStart]);
+			return;
+		}
+		const middle = Math.floor((oldStart + oldEnd) / 2);
+		const left = costs(oldStart, middle, newStart, newEnd);
+		const right = costs(middle, oldEnd, newStart, newEnd, true);
+		let split = 0;
+		let best = Number.POSITIVE_INFINITY;
+		for (let index = 0; index <= newEnd - newStart; index++) {
+			const score = left[index] + right[newEnd - newStart - index];
+			if (score < best) { best = score; split = index; }
+		}
+		align(oldStart, middle, newStart, newStart + split);
+		align(middle, oldEnd, newStart + split, newEnd);
+	};
+	align(0, oldIndexes.length, 0, newIndexes.length);
+	return tasks.map((task, index) => assigned[index] ? { ...task, id: assigned[index] } : task);
+}
+
 function editedRecapFields(text: string, previousTasks: RecapTask[] = []): { recap: string; title?: string; tasks?: RecapTask[] } {
 	const parsed = parseTaskFlowText(text.trim());
 	if (!parsed) return { recap: "" };
-	const tasks = assignTaskIds(parsed.tasks, previousTasks);
+	const tasks = assignTaskIds(preserveEditedTaskIds(parsed.tasks, previousTasks), previousTasks);
 	return { recap: formatTaskFlow(parsed.title, tasks), title: parsed.title, tasks };
 }
 

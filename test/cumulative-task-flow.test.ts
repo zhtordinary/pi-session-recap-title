@@ -273,6 +273,33 @@ test("still updates a task when model supplies a strong stable ID", () => {
 	expect(merged).toEqual([{ id: "usage-audit", title: "用量审计并完成验证", status: "completed" }]);
 });
 
+test("preserves parenthesized task titles when a status glyph is present", () => {
+	const tasks = ["进行中", "已完成", "阻塞", "已暂停", "受阻"].flatMap((suffix) =>
+		(["active", "completed", "paused", "blocked"] as const).map((status) => ({
+			title: `检查服务（${suffix}）`, status,
+		})));
+	const rendered = formatTaskFlow("服务任务回顾", tasks);
+	expect(parseRecapResult(rendered)?.tasks).toEqual(tasks);
+});
+
+test("continues to parse status suffixes from legacy rows without glyphs", () => {
+	const result = parseRecapResult([
+		"○ 服务任务回顾",
+		"├─ 1.修复登录（进行中）",
+		"├─ 2.部署任务（已完成）",
+		"├─ 3.验证任务（已暂停）",
+		"├─ 4.恢复任务（受阻）",
+		"└─ 5.检查服务（阻塞）",
+	].join("\n"));
+	expect(result?.tasks).toEqual([
+		{ title: "修复登录", status: "active" },
+		{ title: "部署任务", status: "completed" },
+		{ title: "验证任务", status: "paused" },
+		{ title: "恢复任务", status: "blocked" },
+		{ title: "检查服务", status: "blocked" },
+	]);
+});
+
 test("keeps a recap title unless a supported change is explicit", () => {
 	const previous = "完成 Reader 适配";
 	const title = "Reader 与官方 Pi Web 融合差异核对";

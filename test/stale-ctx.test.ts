@@ -56,12 +56,19 @@ mock.module("@earendil-works/pi-ai/compat", () => ({
 	setBedrockProviderModule: () => {},
 }));
 
-const { default: factory, parseRecapResult } = await import("../index.ts");
+const { default: factory, formatTaskFlow, parseRecapResult } = await import("../index.ts");
 
 // --- fake building blocks ---------------------------------------------
 const TEST_MODEL = { provider: "anthropic", id: "claude-sonnet-4-6", reasoning: true, contextWindow: 128000, maxTokens: 8192 };
 
-let entries = [
+let entries: Array<{
+	id: string;
+	type: string;
+	timestamp?: string;
+	customType?: string;
+	data?: unknown;
+	message?: { role: string; content: unknown };
+}> = [
 	{
 		id: "e1",
 		type: "message",
@@ -341,6 +348,214 @@ test("/recap-view preserves same-title task IDs when only the heading changes", 
 	await pi.commands["recap-view"]("", makeCtx(stale));
 	const saved = pi.appended.filter((entry) => entry.customType === "session-recap-title:result").at(-1)?.data;
 	expect(saved).toMatchObject({ title: "更新会话回顾", tasks });
+});
+
+type SavedTask = { id: string; title: string; status: "active" | "completed" | "paused" | "blocked" };
+
+async function saveEditedTaskFlow(tasks: SavedTask[], editedTasks: SavedTask[]) {
+	entries = [
+		{ id: "e1", type: "message", message: { role: "user", content: "处理任务" } },
+		{ id: "e2", type: "message", message: { role: "assistant", content: "已经核对任务状态。" } },
+		{ id: "r1", type: "custom", customType: "session-recap-title:result", data: {
+			title: "会话任务回顾", tasks, recap: formatTaskFlow("会话任务回顾", tasks), revision: 1, coverageEndEntryId: "e2",
+		} },
+	];
+	const stale = { get: () => false };
+	const { pi } = boot(stale);
+	editorResult = formatTaskFlow("更新任务回顾", editedTasks);
+	await pi.commands["recap-view"]("", makeCtx(stale));
+	const saved = pi.appended.filter((entry) => entry.customType === "session-recap-title:result").at(-1)?.data as { tasks?: SavedTask[] };
+	await pi.handlers["session_shutdown"]({}, makeCtx(stale));
+	return saved?.tasks;
+}
+
+test("/recap-view keeps literal status suffixes while another field changes", async () => {
+	const tasks: SavedTask[] = [
+		{ id: "stable-a", title: "修复登录（进行中）", status: "completed" },
+		{ id: "stable-b", title: "检查服务（已完成）", status: "active" },
+		{ id: "stable-c", title: "恢复任务（阻塞）", status: "paused" },
+	];
+	expect(await saveEditedTaskFlow(tasks, tasks)).toEqual(tasks);
+});
+
+test("/recap-view retains IDs when renaming either repeated title", async () => {
+	for (const secondStatus of ["active", "completed"] as const) {
+		const tasks: SavedTask[] = [
+			{ id: "stable-a", title: "同名任务", status: "active" },
+			{ id: "stable-b", title: "同名任务", status: secondStatus },
+		];
+		for (const index of [0, 1]) {
+			const edited = tasks.map((task, i) => i === index ? { ...task, title: "同名任务已修改" } : task);
+			expect(await saveEditedTaskFlow(tasks, edited)).toEqual(edited);
+		}
+	}
+});
+
+test("/recap-view preserves repeated identities across insertion and rename", async () => {
+	for (const secondStatus of ["active", "completed"] as const) {
+		const tasks: SavedTask[] = [
+			{ id: "stable-a", title: "同名任务", status: "active" },
+			{ id: "stable-b", title: "同名任务", status: secondStatus },
+		];
+		const added: SavedTask = { id: "ignored", title: "新增任务", status: "paused" };
+		const renamed = { ...tasks[0], title: "同名任务已修改" };
+		for (const edited of [
+			[added, tasks[0], tasks[1]],
+			[added, renamed, tasks[1]],
+			[renamed, added, tasks[1]],
+		]) {
+			const saved = await saveEditedTaskFlow(tasks, edited);
+			expect(saved).toEqual(edited.map((task) => task === added
+				? { ...task, id: expect.stringMatching(/^task-h[0-9a-f]{16}$/) }
+				: task));
+		}
+	}
+});
+
+test("/recap-view aligns repeated titles through every single rename and insertion position", async () => {
+	for (const count of [2, 3, 4]) {
+		const tasks: SavedTask[] = Array.from({ length: count }, (_, index) => ({
+			id: `stable-${index}`, title: "同名任务", status: "active" as const,
+		}));
+		for (let rename = 0; rename < count; rename++) {
+			for (let insert = 0; insert <= count; insert++) {
+				const added: SavedTask = { id: "ignored", title: "新增任务", status: "paused" };
+				const edited = tasks.map((task, index) => index === rename ? { ...task, title: "同名任务已修改" } : task);
+				edited.splice(insert, 0, added);
+				expect(await saveEditedTaskFlow(tasks, edited)).toEqual(edited.map((task) => task === added
+					? { ...task, id: expect.stringMatching(/^task-h[0-9a-f]{16}$/) }
+					: task));
+			}
+		}
+	}
+});
+
+test("/recap-view aligns repeated and unique tasks across reorder and status edits", async () => {
+	const tasks: SavedTask[] = [
+		{ id: "stable-a", title: "同名任务", status: "active" },
+		{ id: "stable-b", title: "同名任务", status: "active" },
+		{ id: "stable-c", title: "独立任务", status: "blocked" },
+	];
+	const edited: SavedTask[] = [
+		tasks[2],
+		{ ...tasks[0], status: "completed" },
+		{ ...tasks[1], title: "同名任务已修改" },
+	];
+	expect(await saveEditedTaskFlow(tasks, edited)).toEqual(edited);
+});
+
+test("/recap-view preserves legacy numeric IDs while resolving a repeated title", async () => {
+	const tasks: SavedTask[] = [
+		{ id: "task-5310349597844962", title: "同名任务", status: "active" },
+		{ id: "stable-b", title: "同名任务", status: "completed" },
+	];
+	const edited = [{ ...tasks[0], title: "同名任务已修改" }, tasks[1]];
+	expect(await saveEditedTaskFlow(tasks, edited)).toEqual(edited);
+});
+
+test("/recap-view preserves the matching repeated task after a deletion", async () => {
+	const tasks: SavedTask[] = [
+		{ id: "stable-a", title: "同名任务", status: "active" },
+		{ id: "stable-b", title: "同名任务", status: "completed" },
+	];
+	expect(await saveEditedTaskFlow(tasks, [tasks[1]])).toEqual([tasks[1]]);
+});
+
+test("/recap-view keeps normalized IDs unique when old tasks contain a duplicate ID", async () => {
+	const tasks: SavedTask[] = [
+		{ id: "stable-a", title: "同名任务", status: "active" },
+		{ id: "stable-a", title: "同名任务", status: "completed" },
+	];
+	const saved = await saveEditedTaskFlow(tasks, tasks);
+	expect(saved).toEqual([
+		tasks[0],
+		{ ...tasks[1], id: expect.stringMatching(/^task-h[0-9a-f]{16}$/) },
+	]);
+});
+
+test("/recap-view handles literal suffixes with repeated identities, insertion and rename", async () => {
+	const tasks: SavedTask[] = [
+		{ id: "stable-a", title: "同名任务（进行中）", status: "active" },
+		{ id: "stable-b", title: "同名任务（进行中）", status: "completed" },
+	];
+	const edited: SavedTask[] = [
+		{ id: "ignored", title: "新增任务", status: "paused" },
+		{ ...tasks[0], title: "同名任务（进行中）已修改" },
+		tasks[1],
+	];
+	expect(await saveEditedTaskFlow(tasks, edited)).toEqual([
+		{ ...edited[0], id: expect.stringMatching(/^task-h[0-9a-f]{16}$/) },
+		edited[1], edited[2],
+	]);
+});
+
+test("/recap-view reload retains IDs after a combined edit", async () => {
+	const original: SavedTask[] = [
+		{ id: "task-5310349597844962", title: "同名任务（进行中）", status: "active" },
+		{ id: "stable-b", title: "同名任务（进行中）", status: "completed" },
+	];
+	const first = await saveEditedTaskFlow(original, [
+		{ id: "ignored", title: "新增任务", status: "paused" },
+		{ ...original[0], title: "同名任务（进行中）已修改" }, original[1],
+	]);
+	expect(first).toHaveLength(3);
+	const reloaded = first as SavedTask[];
+	const next = reloaded.map((task, index) => index === 2 ? { ...task, status: "blocked" as const } : task);
+	expect(await saveEditedTaskFlow(reloaded, next)).toEqual(next);
+});
+
+test("/recap-view preserves legacy IDs and literal suffixes after an empty coverage marker", async () => {
+	const tasks: SavedTask[] = [
+		{ id: "task-5310349597844962", title: "同名任务（进行中）", status: "active" },
+		{ id: "stable-b", title: "同名任务（进行中）", status: "completed" },
+	];
+	entries = [
+		{ id: "e1", type: "message", message: { role: "user", content: "处理任务" } },
+		{ id: "e2", type: "message", message: { role: "assistant", content: "已核对任务。" } },
+		{ id: "r1", type: "custom", customType: "session-recap-title:result", data: {
+			title: "会话任务回顾", tasks, recap: formatTaskFlow("会话任务回顾", tasks), revision: 1, coverageEndEntryId: "e1",
+		} },
+		{ id: "r2", type: "custom", customType: "session-recap-title:result", data: {
+			title: "会话任务回顾", tasks, recap: "", revision: 2, parentRevision: 1, coverageEndEntryId: "e2",
+		} },
+	];
+	const stale = { get: () => false };
+	const { pi } = boot(stale);
+	const edited = [{ ...tasks[0], title: "同名任务（进行中）已修改" }, tasks[1]];
+	editorResult = formatTaskFlow("更新任务回顾", edited);
+	await pi.commands["recap-view"]("", makeCtx(stale));
+	const saved = pi.appended.filter((entry) => entry.customType === "session-recap-title:result").at(-1)?.data;
+	expect(saved).toMatchObject({ tasks: edited, revision: 3, parentRevision: 2, coverageEndEntryId: "e2" });
+	await pi.handlers["session_shutdown"]({}, makeCtx(stale));
+});
+
+test("manual /recap editing preserves literal suffixes and repeated task IDs", async () => {
+	entries = [
+		{ id: "e1", type: "message", message: { role: "user", content: "处理同名任务" } },
+		{ id: "e2", type: "message", message: { role: "assistant", content: "已经处理两个同名任务，核对了保存的状态和身份，并准备完成后续验证。" } },
+	];
+	const tasks: SavedTask[] = [
+		{ id: "stable-a", title: "同名任务（进行中）", status: "active" },
+		{ id: "stable-b", title: "同名任务（进行中）", status: "completed" },
+	];
+	completeSimpleImpl = async () => ({
+		content: [{ type: "text", text: JSON.stringify({ title: "会话任务回顾", tasks }) }], stopReason: "end",
+	});
+	const stale = { get: () => false };
+	const { pi } = boot(stale);
+	editorResult = formatTaskFlow("更新任务回顾", [
+		{ title: "新增任务", status: "paused" },
+		{ ...tasks[0], title: "同名任务（进行中）已修改" },
+		tasks[1],
+	]);
+	await pi.commands["recap"]("", makeCtx(stale));
+	const results = pi.appended.filter((entry) => entry.customType === "session-recap-title:result");
+	expect(results).toHaveLength(2);
+	expect((results[1].data as { tasks?: SavedTask[] }).tasks).toEqual([
+		{ id: expect.stringMatching(/^task-h[0-9a-f]{16}$/), title: "新增任务", status: "paused" },
+		{ ...tasks[0], title: "同名任务（进行中）已修改" }, tasks[1],
+	]);
+	await pi.handlers["session_shutdown"]({}, makeCtx(stale));
 });
 
 test("/recap-view reserves existing IDs when inserting a task before them", async () => {

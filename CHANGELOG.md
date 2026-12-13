@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.9
+
+- Preserve parenthesized status words that are part of a task title when the row already has a status glyph, while continuing to read markerless legacy rows.
+- Align edited tasks with saved IDs across repeated titles, renames and insertions, without changing the saved Recap format.
+
 ## 1.0.8
 
 - Resolve same-title task updates using their explicit positions after stable IDs, and match vacated titles without overwriting unrelated tasks.
