@@ -49,17 +49,23 @@ test("replays the supplied session without letting repeated task-1 erase history
 	});
 
 	expect(snapshots.map(({ title }) => title)).toEqual(EXAMPLE_RECAPS.map(({ title }) => title));
-	expect(tasks.map(({ id, title }) => ({ id, title }))).toEqual([
-		{ id: "task-1", title: EXAMPLE_RECAPS[0].title },
-		{ id: "task-2", title: EXAMPLE_RECAPS[1].title },
-		{ id: "task-3", title: EXAMPLE_RECAPS[2].title },
-	]);
+	expect(tasks.map(({ id, title }) => ({ id, title }))).toEqual(EXAMPLE_RECAPS.map(({ title }) => ({
+		id: expect.stringMatching(/^task-[0-9a-f]{16}$/),
+		title,
+	})));
 	expect(snapshots[2].recap).toBe([
 		`○ ${EXAMPLE_RECAPS[2].title}`,
 		`├─ 1.${EXAMPLE_RECAPS[0].title} ◐`,
 		`├─ 2.${EXAMPLE_RECAPS[1].title} ◐`,
 		`└─ 3.${EXAMPLE_RECAPS[2].title} ◐`,
 	].join("\n"));
+});
+
+test("assigns stable non-positional IDs to new tasks", () => {
+	const first = assignTaskIds([{ id: "task-1", title: "修复消息乱序", status: "active" }]);
+	const repeated = assignTaskIds([{ title: "修复消息乱序", status: "completed" }]);
+	expect(first[0].id).toMatch(/^task-[0-9a-f]{16}$/);
+	expect(repeated[0].id).toBe(first[0].id);
 });
 
 test("still updates a task when model supplies a strong stable ID", () => {

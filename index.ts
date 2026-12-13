@@ -124,6 +124,11 @@ type RecapResult = {
 	parentRevision?: number;
 	coverageEndEntryId?: string;
 };
+type ConversationDeltaWindow = {
+	transcript: string;
+	coverageEndEntryId?: string;
+	hasMore: boolean;
+};
 type RecapPayload = {
 	context?: unknown;
 	overview?: unknown;
@@ -222,6 +227,7 @@ const COMPACTION_SUMMARY_CHARS = 600;
 // payload, so irrelevant session metadata or over-cap transcript changes do
 // not spend another recap call.
 const TRANSCRIPT_CHAR_CAP = 12000;
+const MAX_RECAP_CHUNKS_PER_REQUEST = 8;
 const RECAP_REPAIR_TEXT_CHARS = 4000;
 
 // Task-flow node limit. Keep each tree label compact; number of nodes is
@@ -654,27 +660,37 @@ function buildTranscript(entries: Entry[]): string {
  * message and the latest text-only assistant answer in each user turn. Tool
  * calls/results and thinking blocks are execution noise, not recap context.
  */
-export function buildConversationDelta(entries: Entry[], previous?: RecapResult): string {
+export function buildConversationDeltaWindow(entries: Entry[], previous?: RecapResult): ConversationDeltaWindow {
 	let start = 0;
 	if (previous?.coverageEndEntryId) {
 		const end = entries.findIndex((entry) => entry.id === previous.coverageEndEntryId);
 		if (end >= 0) start = end + 1;
 	}
-	const lines: string[] = [];
+
+	type DeltaGroup = { text: string; endEntryId?: string };
+	const groups: DeltaGroup[] = [];
 	let currentUser: string | undefined;
 	let currentAssistant: string | undefined;
+	let currentEndEntryId: string | undefined;
 
 	const flushTurn = () => {
-		if (currentUser) lines.push(`User: ${currentUser}`);
-		if (currentAssistant) lines.push(`Assistant: ${currentAssistant}`);
+		const lines = [
+			...(currentUser ? [`User: ${currentUser}`] : []),
+			...(currentAssistant ? [`Assistant: ${currentAssistant}`] : []),
+		];
+		if (lines.length > 0) groups.push({ text: lines.join("\n"), endEntryId: currentEndEntryId });
 		currentUser = undefined;
 		currentAssistant = undefined;
+		currentEndEntryId = undefined;
 	};
 
 	for (const entry of entries.slice(start)) {
 		if (entry.type === "compaction" || entry.type === "branch_summary") {
 			flushTurn();
-			if (entry.summary?.trim()) lines.push(`Summary: ${entry.summary.trim().slice(0, COMPACTION_SUMMARY_CHARS)}`);
+			if (entry.summary?.trim()) groups.push({
+				text: `Summary: ${entry.summary.trim().slice(0, COMPACTION_SUMMARY_CHARS)}`,
+				endEntryId: entry.id,
+			});
 			continue;
 		}
 		if (entry.type !== "message" || !entry.message?.role) continue;
@@ -682,20 +698,42 @@ export function buildConversationDelta(entries: Entry[], previous?: RecapResult)
 		const text = extractText(entry.message.content).trim();
 		if (role === "user") {
 			flushTurn();
-			if (text) currentUser = trimText(text, 1200);
+			if (text) {
+				currentUser = trimText(text, 1200);
+				currentEndEntryId = entry.id;
+			}
 		} else if (role === "assistant") {
+			currentEndEntryId = entry.id ?? currentEndEntryId;
 			// A tool call marks preceding assistant text as intermediate work.
 			// The next text-only assistant entry is the visible final answer.
-			if (extractToolCalls(entry.message.content).length > 0) {
-				currentAssistant = undefined;
-			} else if (text) {
-				currentAssistant = trimText(text, 1200);
-			}
+			if (extractToolCalls(entry.message.content).length > 0) currentAssistant = undefined;
+			else if (text) currentAssistant = trimText(text, 1200);
 		}
 		// toolResult entries are deliberately ignored.
 	}
 	flushTurn();
-	return trimText(lines.join("\n"), TRANSCRIPT_CHAR_CAP);
+
+	const selected: string[] = [];
+	let used = 0;
+	let coverageEndEntryId: string | undefined;
+	let selectedGroups = 0;
+	for (const group of groups) {
+		const nextLength = used + (selected.length > 0 ? 1 : 0) + Array.from(group.text).length;
+		if (selected.length > 0 && nextLength > TRANSCRIPT_CHAR_CAP) break;
+		selected.push(group.text);
+		used = nextLength;
+		coverageEndEntryId = group.endEntryId ?? coverageEndEntryId;
+		selectedGroups++;
+	}
+	return {
+		transcript: selected.join("\n"),
+		...(coverageEndEntryId ? { coverageEndEntryId } : {}),
+		hasMore: selectedGroups < groups.length,
+	};
+}
+
+export function buildConversationDelta(entries: Entry[], previous?: RecapResult): string {
+	return buildConversationDeltaWindow(entries, previous).transcript;
 }
 
 function recapStateKey(transcript: string): string {
@@ -902,16 +940,21 @@ export function mergeTaskFlow(previous: RecapTask[], proposed: RecapTask[]): Rec
 
 export function assignTaskIds(tasks: RecapTask[], previous: RecapTask[] = []): RecapTask[] {
 	const previousByTitle = new Map<string, string>();
-	for (const task of previous) if (task.id) previousByTitle.set(task.title, task.id);
+	for (const task of previous) if (task.id && !isWeakTaskId(task.id)) previousByTitle.set(task.title, task.id);
 	const used = new Set<string>();
-	let nextId = 1;
-	const generatedId = (): string => {
-		while (used.has(`task-${nextId}`)) nextId++;
-		return `task-${nextId++}`;
+	const generatedId = (title: string): string => {
+		const base = `task-${createHash("sha256").update(title.trim()).digest("hex").slice(0, 16)}`;
+		let id = base;
+		let suffix = 2;
+		while (used.has(id)) id = `${base}-${suffix++}`;
+		return id;
 	};
 	return tasks.map((task, index) => {
-		const preferred = previousByTitle.get(task.title) ?? task.id ?? previous[index]?.id;
-		const id = preferred && !used.has(preferred) ? preferred : generatedId();
+		const positional = previous[index]?.id;
+		const preferred = previousByTitle.get(task.title)
+			?? (task.id && !isWeakTaskId(task.id) ? task.id : undefined)
+			?? (positional && !isWeakTaskId(positional) ? positional : undefined);
+		const id = preferred && !used.has(preferred) ? preferred : generatedId(task.title);
 		used.add(id);
 		return { ...task, id };
 	});
@@ -1255,8 +1298,11 @@ function readLatestSavedRecap(ctx: ExtensionContext): RecapResult | undefined {
 	for (const entry of [...(ctx.sessionManager.getBranch() as Entry[])].reverse()) {
 		if (entry.type !== "custom" || entry.customType !== RECAP_ENTRY) continue;
 		const data = entry.data as SavedRecapEntry | undefined;
-		if (typeof data?.recap !== "string" || !data.recap.trim()) continue;
-		const parsed = parseTaskFlowText(data.recap);
+		if (typeof data?.recap !== "string") continue;
+		const rawRecap = data.recap.trim();
+		const coverageMarker = typeof data.coverageEndEntryId === "string" && Boolean(data.coverageEndEntryId);
+		if (!rawRecap && !coverageMarker) continue;
+		const parsed = rawRecap ? parseTaskFlowText(rawRecap) : undefined;
 		const parsedTasks = normalizeTasks(data.tasks);
 		const tasks = assignTaskIds(parsedTasks.length > 0 ? parsedTasks : parsed?.tasks ?? []);
 		const savedTitle = typeof data.title === "string" ? normalizeTitle(data.title) : "";
@@ -1265,7 +1311,7 @@ function readLatestSavedRecap(ctx: ExtensionContext): RecapResult | undefined {
 		const revision = typeof data.revision === "number" && Number.isSafeInteger(data.revision) ? data.revision : undefined;
 		const parentRevision = typeof data.parentRevision === "number" && Number.isSafeInteger(data.parentRevision) ? data.parentRevision : undefined;
 		const coverageEndEntryId = typeof data.coverageEndEntryId === "string" && data.coverageEndEntryId ? data.coverageEndEntryId : undefined;
-		const recap = title && tasks.length > 0 ? formatTaskFlow(title, tasks) : data.recap.trim();
+		const recap = rawRecap ? (title && tasks.length > 0 ? formatTaskFlow(title, tasks) : rawRecap) : "";
 		return {
 			recap,
 			...(title ? { title } : {}),
@@ -1631,6 +1677,36 @@ export default function (pi: ExtensionAPI) {
 		return saved;
 	};
 
+	const appendCoverageMarker = (
+		base: RecapResult | undefined,
+		stateKey: string,
+		coverageEndEntryId: string | undefined,
+		completedAt: number,
+	): RecapResult => {
+		const revision = (base?.revision ?? 0) + 1;
+		const saved: RecapResult = {
+			recap: "",
+			...(base?.title ? { title: base.title } : {}),
+			...(base?.tasks?.length ? { tasks: base.tasks } : {}),
+			stateKey,
+			completedAt,
+		revision,
+		...(base?.revision !== undefined ? { parentRevision: base.revision } : {}),
+			...(coverageEndEntryId ? { coverageEndEntryId } : {}),
+		};
+		pi.appendEntry(RECAP_ENTRY, {
+			recap: "",
+			title: saved.title ?? "",
+			tasks: saved.tasks ?? [],
+			stateKey: saved.stateKey,
+			completedAt: saved.completedAt,
+			revision: saved.revision,
+			parentRevision: saved.parentRevision,
+			coverageEndEntryId: saved.coverageEndEntryId,
+		});
+		return saved;
+	};
+
 	const clearRetryTimer = () => {
 		if (retryTimer) {
 			clearTimeout(retryTimer);
@@ -1893,9 +1969,8 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 		const entries = ctx.sessionManager.getBranch() as Entry[];
-		const previousRecap = readLatestSavedRecap(ctx);
-		const baseline = previousRecap ?? (autoTitleValue ? { recap: "", title: autoTitleValue } : undefined);
-		const transcript = buildConversationDelta(entries, previousRecap);
+		let previousRecap = readLatestSavedRecap(ctx);
+		let window = buildConversationDeltaWindow(entries, previousRecap);
 		const startStateKey = startAnchor.stateKey;
 		if (automatic && lastDraftedStateKey === startStateKey) return;
 		const priorAttempt = readLatestRecapAttempt(ctx, startStateKey);
@@ -1915,70 +1990,81 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		try {
-			const result = await generateRecapAndTitle(
-				pi,
-				transcript,
-				ctx,
-				modelOverride(),
-				modelFallback(),
-				request.controller.signal,
-				getSessionIdForLog(ctx),
-				baseline,
-				(kind, model, response) => persistRecapUsage(pi, kind, model, response),
-				() => request.archiveProtected,
-			);
-			if (requestCanceled(request) || !anchorMatchesCurrent(ctx, startAnchor)) return;
+			let chunks = 0;
+			let generatedRecap: RecapResult | undefined;
+			for (;;) {
+				chunks++;
+				const baseline = previousRecap ?? (autoTitleValue ? { recap: "", title: autoTitleValue } : undefined);
+				const result = await generateRecapAndTitle(
+					pi,
+					window.transcript,
+					ctx,
+					modelOverride(),
+					modelFallback(),
+					request.controller.signal,
+					getSessionIdForLog(ctx),
+					baseline,
+					(kind, model, response) => persistRecapUsage(pi, kind, model, response),
+					() => request.archiveProtected,
+				);
+				if (requestCanceled(request) || !anchorMatchesCurrent(ctx, startAnchor)) return;
 
-			if (!result) {
-				// An explicit empty task list is a successful no-op. Consume the
-				// current coverage point so it is not retried after a reload, but
-				// leave the title and recap widget untouched.
-				lastDraftedStateKey = startStateKey;
-				clearRetryTimer();
-				pi.appendEntry(RECAP_ENTRY, {
-					recap: "",
-					title: "",
-					tasks: [],
-					stateKey: startStateKey,
-					completedAt: startAnchor.completedAt,
-					coverageEndEntryId: startAnchor.conversationAnchor,
-				});
-				request.completed = true;
-				return;
+				const coverageEndEntryId = window.coverageEndEntryId
+					?? previousRecap?.coverageEndEntryId
+					?? startAnchor.conversationAnchor;
+				const stateKey = window.hasMore ? recapStateKey(window.transcript) : startStateKey;
+				if (!result) {
+					previousRecap = appendCoverageMarker(previousRecap ?? baseline, stateKey, coverageEndEntryId, startAnchor.completedAt);
+				} else {
+					const appliedTitle = manualRecapTitleValue ?? result.title ?? previousRecap?.title;
+					const saved = appendSavedRecap(ctx, {
+						...result,
+						title: appliedTitle,
+						stateKey,
+						completedAt: startAnchor.completedAt,
+						coverageEndEntryId,
+					}, previousRecap);
+					previousRecap = saved;
+					generatedRecap = saved;
+					if (saved.title) {
+						firstTitleDone = true;
+						clearFirstTitleTimer();
+					}
+				}
+
+				if (!window.hasMore) break;
+				if (chunks >= MAX_RECAP_CHUNKS_PER_REQUEST) {
+					pendingCountAnchor = startAnchor;
+					request.completed = true;
+					return;
+				}
+				window = buildConversationDeltaWindow(ctx.sessionManager.getBranch() as Entry[], previousRecap);
 			}
 
 			lastDraftedStateKey = startStateKey;
-			// /recap-view owns a manually edited heading; manual session names are protected separately.
-			const appliedTitle = manualRecapTitleValue ?? result.title ?? previousRecap?.title;
-			const saved = appendSavedRecap(ctx, {
-				...result,
-				title: appliedTitle,
-				stateKey: startStateKey,
-				completedAt: startAnchor.completedAt,
-				coverageEndEntryId: startAnchor.conversationAnchor,
-			}, previousRecap);
 			clearRetryTimer();
-			if (saved.title) {
-				firstTitleDone = true;
-				clearFirstTitleTimer();
+			if (!generatedRecap?.recap) {
+				request.completed = true;
+				return;
 			}
+			// /recap-view owns a manually edited heading; manual session names are protected separately.
 			const allowAutoName = canApplyAutoTitle();
-			if (saved.title && allowAutoName && sessionFileIsUnchanged(ctx, startAnchor.sessionFile)) {
-				if (getCurrentSessionName() !== saved.title) pi.setSessionName(saved.title);
-				autoTitleValue = saved.title;
+			if (generatedRecap.title && allowAutoName && sessionFileIsUnchanged(ctx, startAnchor.sessionFile)) {
+				if (getCurrentSessionName() !== generatedRecap.title) pi.setSessionName(generatedRecap.title);
+				autoTitleValue = generatedRecap.title;
 			}
-			await safeUi(() => ctx.ui.notify(saved.title ? `回顾已生成：${saved.title}` : "回顾已生成", "info"));
+			await safeUi(() => ctx.ui.notify(generatedRecap.title ? `回顾已生成：${generatedRecap.title}` : "回顾已生成", "info"));
 			if (!automatic) {
-				const edited = await showRecap(ctx, saved.recap, saved.title, request.controller.signal);
-				if (edited !== undefined && edited !== saved.recap) {
+				const edited = await showRecap(ctx, generatedRecap.recap, generatedRecap.title, request.controller.signal);
+				if (edited !== undefined && edited !== generatedRecap.recap) {
 					if (!anchorMatchesCurrent(ctx, startAnchor)) return;
-					const fields = editedRecapFields(edited, saved.tasks);
+					const fields = editedRecapFields(edited, generatedRecap.tasks);
 					if (!fields.recap) {
 						await safeUi(() => ctx.ui.notify("回顾格式无效，未保存", "warning"));
 						return;
 					}
-					const editedSaved = appendSavedRecap(ctx, { ...saved, ...fields }, saved, true);
-					if (editedSaved.title) applyEditedTitle(editedSaved.title, saved.title);
+					const editedSaved = appendSavedRecap(ctx, { ...generatedRecap, ...fields }, generatedRecap, true);
+					if (editedSaved.title) applyEditedTitle(editedSaved.title, generatedRecap.title);
 					await safeUi(() => ctx.ui.notify(editedSaved.title ? `回顾已保存：${editedSaved.title}` : "回顾已保存", "info"));
 				}
 			}

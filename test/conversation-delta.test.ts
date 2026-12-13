@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { buildConversationDelta, buildFirstAnswerTitleSource } from "../index.ts";
+import { buildConversationDelta, buildConversationDeltaWindow, buildFirstAnswerTitleSource } from "../index.ts";
 
 const message = (id, role, content, extra = {}) => ({
 	id,
@@ -36,6 +36,38 @@ test("Recap delta keeps each user prompt and final visible answer only", () => {
 	expect(delta).not.toContain("中间回答内容");
 	expect(delta).not.toContain("隐藏工具参数");
 	expect(delta).not.toContain("隐藏工具结果");
+});
+
+test("long Recap deltas advance through complete contiguous windows", () => {
+	const entries = Array.from({ length: 13 }, (_, index) => [
+		message(`u${index + 1}`, "user", `turn-${index + 1} user ` + "x".repeat(1150)),
+		message(`a${index + 1}`, "assistant", `turn-${index + 1} assistant ` + "y".repeat(1150)),
+	]).flat();
+	const windows: Array<ReturnType<typeof buildConversationDeltaWindow>> = [];
+	let previous: { coverageEndEntryId?: string } | undefined;
+	for (;;) {
+		const window = buildConversationDeltaWindow(entries, previous);
+		windows.push(window);
+		if (!window.hasMore) break;
+		expect(window.coverageEndEntryId).toBeDefined();
+		previous = { coverageEndEntryId: window.coverageEndEntryId };
+	}
+
+	expect(windows.length).toBeGreaterThan(1);
+	for (const window of windows) expect(Array.from(window.transcript).length).toBeLessThanOrEqual(12000);
+	const combined = windows.map(({ transcript }) => transcript).join("\n");
+	for (let index = 1; index <= 13; index++) {
+		expect(combined).toContain(`turn-${index} user`);
+		expect(combined).toContain(`turn-${index} assistant`);
+	}
+	for (const window of windows) {
+		const userTurns = [...window.transcript.matchAll(/turn-(\d+) user/g)].map((match) => match[1]);
+		const assistantTurns = [...window.transcript.matchAll(/turn-(\d+) assistant/g)].map((match) => match[1]);
+		expect(userTurns).toEqual(assistantTurns);
+	}
+	const firstEnd = Number(windows[0].coverageEndEntryId?.slice(1));
+	expect(firstEnd).toBeGreaterThan(0);
+	expect(windows[1].transcript).not.toContain(`turn-${firstEnd} user`);
 });
 
 test("Recap delta carries only compaction summaries after coverage", () => {

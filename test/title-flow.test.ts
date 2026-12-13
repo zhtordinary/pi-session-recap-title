@@ -37,6 +37,7 @@ type CallKind = "title" | "recap";
 let completeSimpleImpl: (signal?: AbortSignal, kind?: CallKind) => Promise<unknown>;
 let lastPrompt = "";
 let lastRecapPrompt = "";
+let recapPrompts: string[] = [];
 let titleCalls = 0;
 let recapCalls = 0;
 let currentSessionName: string | undefined;
@@ -59,6 +60,7 @@ mock.module("@earendil-works/pi-ai/compat", () => ({
 		} else {
 			recapCalls++;
 			lastRecapPrompt = prompt;
+			recapPrompts.push(prompt);
 			lastRecapOptions = options ?? {};
 		}
 		return kind === "recap" ? recapSimpleImpl() : completeSimpleImpl(options?.signal, kind);
@@ -93,6 +95,7 @@ afterEach(() => {
 	recapCalls = 0;
 	lastRecapOptions = {};
 	lastRecapPrompt = "";
+	recapPrompts = [];
 	recapSimpleImpl = async () => ({
 		content: [{ type: "text", text: GOOD_RECAP }],
 		stopReason: "end",
@@ -690,6 +693,33 @@ test("manual rename after auto title is not overwritten by later recap", async (
 	expect(currentSessionName).toBe("用户自定义标题");
 });
 
+test("long Recap input is processed in contiguous saved windows", async () => {
+	sessionNames.length = 0;
+	recapCalls = 0;
+	entries = Array.from({ length: 13 }, (_, index) => [
+		{ id: `u${index + 1}`, type: "message", message: { role: "user", content: `turn-${index + 1} user ${"x".repeat(1150)}` } },
+		{ id: `a${index + 1}`, type: "message", message: { role: "assistant", content: `turn-${index + 1} assistant ${"y".repeat(1150)}` } },
+	]).flat();
+	recapSimpleImpl = async () => ({
+		content: [{ type: "text", text: JSON.stringify({
+			title: "长会话任务流转",
+			tasks: [{ id: `window-${recapCalls}`, title: `回顾窗口 ${recapCalls}`, status: "completed" }],
+		}) }],
+		stopReason: "end",
+	});
+	const { commands, handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	await commands["recap"]("", ctx);
+	const results = appendedData.filter((entry) => entry.customType === "session-recap-title:result" && (entry.data as { recap?: string }).recap);
+	expect(recapCalls).toBeGreaterThan(1);
+	expect(results.length).toBe(recapCalls);
+	expect(recapPrompts[0]).toContain("turn-1 user");
+	expect(recapPrompts[0]).not.toContain("turn-13 user");
+	expect(recapPrompts.at(-1)).toContain("turn-13 user");
+	expect((results.at(-1)?.data as { coverageEndEntryId?: string })?.coverageEndEntryId).toBe("a13");
+	await handlers["session_shutdown"]({}, ctx);
+});
+
 test("Recap keeps the first title through verification, landing and cleanup", async () => {
 	sessionNames.length = 0;
 	const title = "乐观消息恢复后乱序修复";
@@ -755,7 +785,13 @@ test("Recap can rename an automatic title when the user changes the main goal", 
 	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
 	await commands["recap"]("", ctx);
 	const result = appendedData.find((entry) => entry.customType === "session-recap-title:result");
-	expect(result?.data).toMatchObject({ title: newTitle, tasks });
+	expect(result?.data).toMatchObject({
+		title: newTitle,
+		tasks: [
+			{ title: "首个任务", status: "completed" },
+			{ id: "billing-evidence", title: newTitle, status: "active" },
+		],
+	});
 	expect(result?.data).not.toHaveProperty("titleChange");
 	expect(lastRecapPrompt).toContain("改做 CPA 历史账期缺证修复");
 	expect(lastRecapPrompt).toContain("首个任务");
