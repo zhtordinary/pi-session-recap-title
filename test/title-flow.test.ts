@@ -726,6 +726,65 @@ test("saved Recap keeps existing task IDs when a weak position conflicts with a 
 	await handlers["session_shutdown"]({}, ctx);
 });
 
+test("saved Recap updates the intended same-title task by weak position", async () => {
+	const title = "同名任务回顾";
+	const tasks = [
+		{ id: "stable-a", title: "同名任务", status: "active" },
+		{ id: "stable-b", title: "同名任务", status: "active" },
+	];
+	currentSessionName = title;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "开始两个同名任务" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "两个任务均已开始。" } },
+		{
+			id: "r1", type: "custom", customType: "session-recap-title:result",
+			data: { title, tasks, recap: `○ ${title}\n├─ 1.同名任务 ◐\n└─ 2.同名任务 ◐`, coverageEndEntryId: "a1", revision: 1 },
+		},
+		{ id: "u2", type: "message", message: { role: "user", content: "完成第二个同名任务" } },
+		{ id: "a2", type: "message", message: { role: "assistant", content: "第二个同名任务已经完成并核对，第一项仍在进行；两个任务的状态与身份均须分别保留。" } },
+	];
+	recapSimpleImpl = async () => ({
+		content: [{ type: "text", text: JSON.stringify({ title, tasks: [{ id: "task-2", title: "同名任务", status: "completed" }] }) }],
+		stopReason: "end",
+	});
+	const { commands, handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	await commands["recap"]("", ctx);
+	expect(recapCalls).toBe(1);
+	const saved = appendedData.filter((entry) => entry.customType === "session-recap-title:result").at(-1)?.data;
+	expect(saved).toMatchObject({ tasks: [tasks[0], { ...tasks[1], status: "completed" }] });
+	await handlers["session_shutdown"]({}, ctx);
+});
+
+test("a legacy numeric hash ID survives Recap reload and a later rename", async () => {
+	const title = "旧任务回顾";
+	const id = "task-5310349597844962";
+	const task = { id, title: "任务621已修改", status: "active" };
+	currentSessionName = title;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "处理任务621" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "任务名称已经修改，身份需保留。" } },
+		{
+			id: "r1", type: "custom", customType: "session-recap-title:result",
+			data: { title, tasks: [task], recap: `○ ${title}\n└─ 1.${task.title} ◐`, coverageEndEntryId: "a1", revision: 1 },
+		},
+		{ id: "u2", type: "message", message: { role: "user", content: "完成任务621" } },
+		{ id: "a2", type: "message", message: { role: "assistant", content: "任务621已经完成并验证，旧的任务标识保持不变，回顾需要保存最终状态和名称。" } },
+	];
+	recapSimpleImpl = async () => ({
+		content: [{ type: "text", text: JSON.stringify({ title, tasks: [{ id, title: "任务621已完成", status: "completed" }] }) }],
+		stopReason: "end",
+	});
+	const { commands, handlers, ctx } = boot();
+	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
+	await commands["recap"]("", ctx);
+	expect(recapCalls).toBe(1);
+	expect(lastRecapPrompt).toContain(id);
+	const saved = appendedData.filter((entry) => entry.customType === "session-recap-title:result").at(-1)?.data;
+	expect(saved).toMatchObject({ tasks: [{ id, title: "任务621已完成", status: "completed" }] });
+	await handlers["session_shutdown"]({}, ctx);
+});
+
 test("empty coverage markers keep the prior non-empty Recap as baseline", async () => {
 	sessionNames.length = 0;
 	recapCalls = 0;

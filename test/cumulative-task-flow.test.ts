@@ -50,7 +50,7 @@ test("preserves id-less new tasks across successive recaps", () => {
 
 	expect(snapshots.map(({ title }) => title)).toEqual(EXAMPLE_RECAPS.map(({ title }) => title));
 	expect(tasks.map(({ id, title }) => ({ id, title }))).toEqual(EXAMPLE_RECAPS.map(({ title }) => ({
-		id: expect.stringMatching(/^task-[0-9a-f]{16}$/),
+		id: expect.stringMatching(/^task-h[0-9a-f]{16}$/),
 		title,
 	})));
 	expect(snapshots[2].recap).toBe([
@@ -64,8 +64,132 @@ test("preserves id-less new tasks across successive recaps", () => {
 test("assigns stable non-positional IDs to new tasks", () => {
 	const first = assignTaskIds([{ id: "task-1", title: "修复消息乱序", status: "active" }]);
 	const repeated = assignTaskIds([{ title: "修复消息乱序", status: "completed" }]);
-	expect(first[0].id).toMatch(/^task-[0-9a-f]{16}$/);
+	expect(first[0].id).toMatch(/^task-h[0-9a-f]{16}$/);
 	expect(repeated[0].id).toBe(first[0].id);
+});
+
+test("new IDs with numeric hash bytes remain stable after reload and rename", () => {
+	const previous = assignTaskIds([{ title: "任务621", status: "active" }]);
+	expect(previous[0].id).toBe("task-h5310349597844962");
+	const reloaded = assignTaskIds(previous, [], true);
+	const updated = assignTaskIds(mergeTaskFlow(reloaded, [
+		{ id: previous[0].id, title: "任务621已完成", status: "completed" },
+	]), reloaded);
+	expect(updated).toEqual([{ id: previous[0].id, title: "任务621已完成", status: "completed" }]);
+});
+
+test("keeps a legacy numeric-only hash ID through reload and rename", () => {
+	const id = "task-5310349597844962";
+	for (const title of ["任务621", "任务621已修改"]) {
+		const previous = [{ id, title, status: "active" as const }];
+		const reloaded = assignTaskIds(previous, [], true);
+		expect(reloaded).toEqual(previous);
+		const updated = assignTaskIds(mergeTaskFlow(reloaded, [
+			{ id, title: "任务621已完成", status: "completed" },
+		]), reloaded);
+		expect(updated).toEqual([{ id, title: "任务621已完成", status: "completed" }]);
+	}
+});
+
+test("treats a padded numeric model ID as a weak position unless it is a saved legacy ID", () => {
+	const previous = [
+		{ id: "stable-a", title: "任务 A", status: "active" as const },
+		{ id: "stable-b", title: "任务 B", status: "active" as const },
+	];
+	const proposed = [{ id: "task-0000000000000002", title: "任务 B 已完成", status: "completed" as const }];
+	const saved = assignTaskIds(mergeTaskFlow(previous, proposed), previous);
+	expect(saved).toEqual([previous[0], { ...previous[1], title: "任务 B 已完成", status: "completed" }]);
+	const first = assignTaskIds([{ id: "task-0000000000000001", title: "首次任务", status: "active" }]);
+	expect(first[0].id).toMatch(/^task-h[0-9a-f]{16}$/);
+});
+
+test("matches same-title tasks by their explicit weak positions", () => {
+	const previous = [
+		{ id: "stable-a", title: "同名任务", status: "active" as const },
+		{ id: "stable-b", title: "同名任务", status: "active" as const },
+	];
+	const partial = assignTaskIds(mergeTaskFlow(previous, [
+		{ id: "task-2", title: "同名任务", status: "completed" },
+	]), previous);
+	expect(partial).toEqual([previous[0], { ...previous[1], status: "completed" }]);
+	const reordered = assignTaskIds(mergeTaskFlow(previous, [
+		{ id: "task-2", title: "同名任务", status: "completed" },
+		{ id: "task-1", title: "同名任务", status: "active" },
+	]), previous);
+	expect(reordered).toEqual([previous[0], { ...previous[1], status: "completed" }]);
+});
+
+test("keeps the intended identity after a strong rename creates matching titles", () => {
+	const previous = [
+		{ id: "stable-a", title: "同名任务", status: "active" as const },
+		{ id: "stable-b", title: "其他任务", status: "active" as const },
+	];
+	const renamed = assignTaskIds(mergeTaskFlow(previous, [
+		{ id: "stable-b", title: "同名任务", status: "active" },
+	]), previous);
+	expect(renamed).toEqual([previous[0], { ...previous[1], title: "同名任务" }]);
+	const saved = assignTaskIds(mergeTaskFlow(renamed, [
+		{ id: "task-2", title: "同名任务", status: "completed" },
+	]), renamed);
+	expect(saved).toEqual([renamed[0], { ...renamed[1], status: "completed" }]);
+});
+
+test("uses a vacated old title for a task at its explicit weak position", () => {
+	const previous = [
+		{ id: "stable-a", title: "任务 A", status: "active" as const },
+		{ id: "stable-b", title: "任务 B", status: "active" as const },
+	];
+	const saved = assignTaskIds(mergeTaskFlow(previous, [
+		{ id: "stable-a", title: "任务 X", status: "active" },
+		{ id: "task-2", title: "任务 A", status: "completed" },
+	]), previous);
+	expect(saved).toEqual([
+		{ id: "stable-a", title: "任务 X", status: "active" },
+		{ id: "stable-b", title: "任务 A", status: "completed" },
+	]);
+});
+
+test("reserves unchanged task identities before positional fallback in edits", () => {
+	const previous = [
+		{ id: "stable-a", title: "任务 A", status: "active" as const },
+		{ id: "stable-b", title: "任务 B", status: "completed" as const },
+	];
+	const tasks = assignTaskIds([
+		{ title: "新增任务 C", status: "active" },
+		{ title: "任务 A", status: "active" },
+		{ title: "任务 B", status: "completed" },
+	], previous);
+	expect(tasks).toEqual([
+		{ id: expect.stringMatching(/^task-h[0-9a-f]{16}$/), title: "新增任务 C", status: "active" },
+		previous[0],
+		previous[1],
+	]);
+});
+
+test("preserves same-title task IDs in order during id-less edits", () => {
+	const previous = [
+		{ id: "stable-a", title: "同名任务", status: "active" as const },
+		{ id: "stable-b", title: "同名任务", status: "completed" as const },
+	];
+	const tasks = assignTaskIds(previous.map(({ title, status }) => ({ title, status })), previous);
+	expect(tasks).toEqual(previous);
+});
+
+test("reserves explicit stable IDs before matching id-less titles", () => {
+	const previous = [
+		{ id: "stable-a", title: "任务 A", status: "active" as const },
+		{ id: "stable-b", title: "任务 B", status: "active" as const },
+	];
+	const tasks = assignTaskIds([
+		{ title: "新增任务 C", status: "active" },
+		{ id: "stable-a", title: "任务 A", status: "active" },
+		{ id: "stable-b", title: "任务 B", status: "active" },
+	], previous);
+	expect(tasks).toEqual([
+		{ id: expect.stringMatching(/^task-h[0-9a-f]{16}$/), title: "新增任务 C", status: "active" },
+		previous[0],
+		previous[1],
+	]);
 });
 
 test("maps a weak model ID to the canonical task at the same position", () => {
@@ -101,7 +225,7 @@ test("matches a reordered weak position instead of the candidate's array index",
 		expect(tasks).toEqual([
 			previous[0],
 			{ id: previous[1].id, title, status: "completed" },
-			{ id: expect.stringMatching(/^task-[0-9a-f]{16}$/), title: "新任务 C", status: "active" },
+			{ id: expect.stringMatching(/^task-h[0-9a-f]{16}$/), title: "新任务 C", status: "active" },
 		]);
 	}
 });

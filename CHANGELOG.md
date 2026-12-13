@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.8
+
+- Resolve same-title task updates using their explicit positions after stable IDs, and match vacated titles without overwriting unrelated tasks.
+- Generate stable task IDs with a distinct prefix while preserving existing numeric-only hash IDs when reading saved Recaps.
+- Reserve existing task IDs across the full edited task list, including repeated titles and inserted tasks.
+
 ## 1.0.7
 
 - Match tasks globally by stable ID, existing title, then explicit weak position so reordered or conflicting output cannot claim another existing task first.

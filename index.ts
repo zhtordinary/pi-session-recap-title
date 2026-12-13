@@ -908,9 +908,15 @@ function normalizeTasks(value: unknown): RecapTask[] {
 }
 
 const WEAK_TASK_ID_PATTERN = /^(?:task[-_ ]?)?\d+$/iu;
+// shortcut: stored numeric hashes overlap padded positions; new hashes use a separate prefix.
+const LEGACY_NUMERIC_HASH_ID_PATTERN = /^task-\d{16}$/iu;
 
 function isWeakTaskId(id: string | undefined): boolean {
 	return !id || WEAK_TASK_ID_PATTERN.test(id);
+}
+
+function isStoredStableTaskId(id: string | undefined): boolean {
+	return Boolean(id && (!isWeakTaskId(id) || LEGACY_NUMERIC_HASH_ID_PATTERN.test(id)));
 }
 
 function weakTaskPosition(id: string | undefined): number | undefined {
@@ -935,11 +941,13 @@ export function mergeTaskFlow(previous: RecapTask[], proposed: RecapTask[]): Rec
 			used.add(index);
 		});
 	};
-	match((task, candidate) => Boolean(task.id && !isWeakTaskId(task.id) && task.id === candidate.id));
+	match((task, candidate) => isStoredStableTaskId(task.id) && task.id === candidate.id);
+	match((task, candidate, taskIndex) => task.title === candidate.title && weakTaskPosition(candidate.id) === taskIndex);
 	match((task, candidate) => task.title === candidate.title);
 	// shortcut: weak positions cannot distinguish a rename from a new task; use stable IDs for unambiguous matching.
 	match((_task, candidate, taskIndex) => weakTaskPosition(candidate.id) === taskIndex
-		&& !previous.some((task) => task.title === candidate.title));
+		&& !previous.some((task, index) => task.title === candidate.title
+			&& (matches[index] < 0 || proposed[matches[index]].title === candidate.title)));
 	const merged = previous.map((task, taskIndex) => {
 		const index = matches[taskIndex];
 		return index < 0 ? task : { ...task, ...proposed[index], ...(task.id ? { id: task.id } : {}) };
@@ -947,23 +955,36 @@ export function mergeTaskFlow(previous: RecapTask[], proposed: RecapTask[]): Rec
 	return [...merged, ...proposed.filter((_task, index) => !used.has(index))];
 }
 
-export function assignTaskIds(tasks: RecapTask[], previous: RecapTask[] = []): RecapTask[] {
-	const previousByTitle = new Map<string, string>();
-	for (const task of previous) if (task.id && !isWeakTaskId(task.id)) previousByTitle.set(task.title, task.id);
+export function assignTaskIds(tasks: RecapTask[], previous: RecapTask[] = [], fromSaved = false): RecapTask[] {
+	const assigned: Array<string | undefined> = tasks.map(() => undefined);
 	const used = new Set<string>();
+	const previousIds = new Set(previous.map((task) => task.id));
+	const reusable = (id: string | undefined): id is string => Boolean(id && (
+		!isWeakTaskId(id) || (LEGACY_NUMERIC_HASH_ID_PATTERN.test(id) && (fromSaved || previousIds.has(id)))
+	));
+	const reserve = (index: number, id: string | undefined) => {
+		if (!reusable(id) || used.has(id)) return;
+		assigned[index] = id;
+		used.add(id);
+	};
+	tasks.forEach((task, index) => reserve(index, task.id));
+	tasks.forEach((task, index) => {
+		if (assigned[index]) return;
+		const match = previous.find((old) => old.title === task.title && reusable(old.id) && !used.has(old.id));
+		reserve(index, match?.id);
+	});
+	tasks.forEach((_task, index) => {
+		if (!assigned[index]) reserve(index, previous[index]?.id);
+	});
 	const generatedId = (title: string): string => {
-		const base = `task-${createHash("sha256").update(title.trim()).digest("hex").slice(0, 16)}`;
+		const base = `task-h${createHash("sha256").update(title.trim()).digest("hex").slice(0, 16)}`;
 		let id = base;
 		let suffix = 2;
 		while (used.has(id)) id = `${base}-${suffix++}`;
 		return id;
 	};
 	return tasks.map((task, index) => {
-		const positional = previous[index]?.id;
-		const preferred = (task.id && !isWeakTaskId(task.id) ? task.id : undefined)
-			?? previousByTitle.get(task.title)
-			?? (positional && !isWeakTaskId(positional) ? positional : undefined);
-		const id = preferred && !used.has(preferred) ? preferred : generatedId(task.title);
+		const id = assigned[index] ?? generatedId(task.title);
 		used.add(id);
 		return { ...task, id };
 	});
@@ -1313,7 +1334,7 @@ function readLatestSavedRecap(ctx: ExtensionContext): RecapResult | undefined {
 		const coverageEndEntryId = typeof data.coverageEndEntryId === "string" && data.coverageEndEntryId ? data.coverageEndEntryId : undefined;
 		if (!rawRecap) {
 			if (coverageEndEntryId && !latestCoverageMarker) {
-				const markerTasks = assignTaskIds(normalizeTasks(data.tasks));
+				const markerTasks = assignTaskIds(normalizeTasks(data.tasks), [], true);
 				const markerTitle = typeof data.title === "string" ? normalizeTitle(data.title) : "";
 				const markerRevision = typeof data.revision === "number" && Number.isSafeInteger(data.revision) ? data.revision : undefined;
 				const markerParentRevision = typeof data.parentRevision === "number" && Number.isSafeInteger(data.parentRevision) ? data.parentRevision : undefined;
@@ -1333,7 +1354,7 @@ function readLatestSavedRecap(ctx: ExtensionContext): RecapResult | undefined {
 
 		const parsed = parseTaskFlowText(rawRecap);
 		const parsedTasks = normalizeTasks(data.tasks);
-		const tasks = assignTaskIds(parsedTasks.length > 0 ? parsedTasks : parsed?.tasks ?? []);
+		const tasks = assignTaskIds(parsedTasks.length > 0 ? parsedTasks : parsed?.tasks ?? [], [], true);
 		const savedTitle = typeof data.title === "string" ? normalizeTitle(data.title) : "";
 		const title = savedTitle || parsed?.title || "";
 		const usage = normalizeUsage(data.usage);

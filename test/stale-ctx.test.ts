@@ -319,6 +319,57 @@ test("/recap-view appends a revision without moving coverage", async () => {
 	expect(data.recap).toContain("补充编辑节点");
 });
 
+test("/recap-view preserves same-title task IDs when only the heading changes", async () => {
+	const tasks = [
+		{ id: "stable-a", title: "同名任务", status: "active" },
+		{ id: "stable-b", title: "同名任务", status: "completed" },
+	];
+	entries = [
+		{ id: "e1", type: "message", message: { role: "user", content: "处理同名任务" } },
+		{ id: "e2", type: "message", message: { role: "assistant", content: "任务已经处理并核对。" } },
+		{
+			id: "r1", type: "custom", customType: "session-recap-title:result",
+			data: {
+				title: "原会话回顾", tasks, revision: 1, coverageEndEntryId: "e2",
+				recap: "○ 原会话回顾\n├─ 1.同名任务 ◐\n└─ 2.同名任务 ✓",
+			},
+		},
+	];
+	const stale = { get: () => false };
+	const { pi } = boot(stale);
+	editorResult = "○ 更新会话回顾\n├─ 1.同名任务 ◐\n└─ 2.同名任务 ✓";
+	await pi.commands["recap-view"]("", makeCtx(stale));
+	const saved = pi.appended.filter((entry) => entry.customType === "session-recap-title:result").at(-1)?.data;
+	expect(saved).toMatchObject({ title: "更新会话回顾", tasks });
+});
+
+test("/recap-view reserves existing IDs when inserting a task before them", async () => {
+	const tasks = [
+		{ id: "stable-a", title: "任务 A", status: "active" },
+		{ id: "stable-b", title: "任务 B", status: "completed" },
+	];
+	entries = [
+		{ id: "e1", type: "message", message: { role: "user", content: "处理两个任务" } },
+		{ id: "e2", type: "message", message: { role: "assistant", content: "两个任务的状态已经核对。" } },
+		{
+			id: "r1", type: "custom", customType: "session-recap-title:result",
+			data: {
+				title: "会话任务回顾", tasks, revision: 1, coverageEndEntryId: "e2",
+				recap: "○ 会话任务回顾\n├─ 1.任务 A ◐\n└─ 2.任务 B ✓",
+			},
+		},
+	];
+	const stale = { get: () => false };
+	const { pi } = boot(stale);
+	editorResult = "○ 会话任务回顾\n├─ 1.新增任务 C ◐\n├─ 2.任务 A ◐\n└─ 3.任务 B ✓";
+	await pi.commands["recap-view"]("", makeCtx(stale));
+	const saved = pi.appended.filter((entry) => entry.customType === "session-recap-title:result").at(-1)?.data;
+	expect(saved).toMatchObject({ tasks: [
+		{ id: expect.stringMatching(/^task-h[0-9a-f]{16}$/), title: "新增任务 C", status: "active" },
+		tasks[0], tasks[1],
+	] });
+});
+
 test("/recap-view honors explicit task deletion", async () => {
 	entries = [
 		{ id: "e1", type: "message", message: { role: "user", content: "第一阶段" } },
