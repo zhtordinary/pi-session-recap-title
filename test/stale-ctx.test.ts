@@ -999,7 +999,7 @@ const identityTasks: SavedTask[] = [
 function identityBaseline() {
 	entries = [
 		{ id: "e1", type: "message", message: { role: "user", content: "处理任务" } },
-		{ id: "e2", type: "message", message: { role: "assistant", content: "已核对所有任务并完成对应状态的检查和记录。" } },
+		{ id: "e2", type: "message", message: { role: "assistant", content: "已核对所有任务并完成对应状态的检查、记录和后续结果确认，准备进入下一阶段。" } },
 		{ id: "r1", type: "custom", customType: "session-recap-title:result", data: {
 			title: "任务流转回顾", tasks: identityTasks, recap: formatTaskFlow("任务流转回顾", identityTasks), revision: 1, coverageEndEntryId: "e2",
 		} },
@@ -1011,17 +1011,19 @@ test.each(["recap-view", "recap"])("/%s preserves marked IDs through reorder, de
 	const stale = { get: () => false };
 	const { pi } = boot(stale);
 	completeSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title: "任务流转回顾", tasks: identityTasks }) }], stopReason: "end" });
+	let editorPrefill = "";
 	editorImpl = async (_title, prefill) => {
-		for (const task of identityTasks) expect(prefill).toContain(identityMarker(task.id));
+		editorPrefill = prefill;
 		return taggedFlow("任务流转回顾", [identityTasks[2], identityTasks[0]]);
 	};
 	await pi.commands[command]("", makeCtx(stale));
+	for (const task of identityTasks) expect(editorPrefill).toContain(identityMarker(task.id));
 	const results = pi.appended.filter((entry) => entry.customType === "session-recap-title:result");
 	const saved = results.at(-1)?.data as { tasks: SavedTask[]; recap: string };
 	expect(saved.tasks).toEqual([identityTasks[2], identityTasks[0]]);
 	entries.push({ id: "r2", type: "custom", customType: "session-recap-title:result", data: saved });
 	entries.push({ id: "e3", type: "message", message: { role: "user", content: "完成 A" } });
-	entries.push({ id: "e4", type: "message", message: { role: "assistant", content: "已经完成 A 并检查了相关结果和最终状态。" } });
+	entries.push({ id: "e4", type: "message", message: { role: "assistant", content: "已经完成 A 并检查了相关结果和最终状态，确认所有具体验证步骤均已通过。" } });
 	await pi.handlers["session_shutdown"]({}, makeCtx(stale));
 	const next = boot(stale);
 	completeSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title: "任务流转回顾", tasks: [{ id: "a", title: "A 已完成", status: "completed" }] }) }], stopReason: "end" });
@@ -1050,7 +1052,7 @@ test.each([
 test("an invalid model response and invalid repair cannot advance coverage", async () => {
 	identityBaseline();
 	entries.push({ id: "e3", type: "message", message: { role: "user", content: "更新任务状态" } });
-	entries.push({ id: "e4", type: "message", message: { role: "assistant", content: "已检查任务状态并确认全部变更等待回顾记录。" } });
+	entries.push({ id: "e4", type: "message", message: { role: "assistant", content: "已检查任务状态并确认全部变更等待回顾记录，所有验证证据和结果已经完整整理。" } });
 	let calls = 0;
 	completeSimpleImpl = async () => { calls++; return { content: [{ type: "text", text: "{}" }], stopReason: "end" }; };
 	const stale = { get: () => false };
@@ -1063,7 +1065,11 @@ test("an invalid model response and invalid repair cannot advance coverage", asy
 });
 
 test("an empty coverage marker alone is not an editable recap", async () => {
-	entries = [{ id: "r1", type: "custom", customType: "session-recap-title:result", data: { recap: "", tasks: [], coverageEndEntryId: "e2" } }];
+	entries = [
+		{ id: "e1", type: "message", message: { role: "user", content: "你好" } },
+		{ id: "e2", type: "message", message: { role: "assistant", content: "你好，有什么可以帮助你的？" } },
+		{ id: "r1", type: "custom", customType: "session-recap-title:result", data: { recap: "", tasks: [], coverageEndEntryId: "e2" } },
+	];
 	const stale = { get: () => false };
 	const { pi } = boot(stale);
 	let opened = false;
