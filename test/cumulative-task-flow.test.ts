@@ -362,8 +362,14 @@ test("a previously unknown stable ID remains a distinct task even with a repeate
 
 test("valid wrapped task text is parsed before a fallback baseline", () => {
 	const previous = [{ id: "stable-a", title: "检验", status: "active" as const }];
-	const result = parseRecapResult(JSON.stringify({ recap: "○ 任务流转回顾\n└─ 1.检验 ✓" }), "任务流转回顾", previous);
-	expect(result?.tasks).toEqual([{ title: "检验", status: "completed" }]);
+	for (const payload of [
+		{ recap: "○ 任务流转回顾\n└─ 1.检验 ✓" },
+		{ tasks: [], recap: "○ 任务流转回顾\n└─ 1.检验 ✓" },
+		{ tasks: [], currentTask: { title: "检验", status: "completed" } },
+	]) {
+		const result = parseRecapResult(JSON.stringify(payload), "任务流转回顾", previous);
+		expect(result?.tasks).toEqual([{ title: "检验", status: "completed" }]);
+	}
 });
 
 test("invalid or partial model responses do not silently become the prior baseline", () => {
@@ -372,6 +378,8 @@ test("invalid or partial model responses do not silently become the prior baseli
 		{},
 		{ title: "任务流转回顾" },
 		{ tasks: "not an array" },
+		{ tasks: [], currentTask: {} },
+		{ tasks: [], recap: "格式错误的任务树" },
 		{ tasks: [{ title: "检验", status: "compeleted" }] },
 		{ tasks: [{ title: "检验" }] },
 		{ tasks: [{ title: "检验", status: "active" }, {}] },

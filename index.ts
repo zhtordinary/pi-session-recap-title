@@ -1120,12 +1120,15 @@ function parseRecapResultDetailed(text: string, fallbackTitle?: string, fallback
 		const payload = value as RecapPayload & { titleChange?: unknown };
 		const canRename = !baseline || payload.titleChange === "scope" || payload.titleChange === "clarify";
 		const title = (canRename && typeof payload.title === "string" ? normalizeTitle(payload.title) : "") || baseline;
-		if (payload.tasks === undefined && payload.currentTask === undefined && typeof payload.recap === "string") {
-			const result = parseRenderedFlow(payload.recap);
+		if (payload.tasks !== undefined && !Array.isArray(payload.tasks)) continue;
+		const hasTasks = Array.isArray(payload.tasks) && payload.tasks.length > 0;
+		const legacyTask = !hasTasks && payload.currentTask !== undefined;
+		if (!hasTasks && !legacyTask && payload.recap !== undefined) {
+			const result = typeof payload.recap === "string" ? parseRenderedFlow(payload.recap) : undefined;
 			if (result) return { result, reason: "ok" };
 			continue;
 		}
-		const rawTasks = payload.tasks === undefined && payload.currentTask !== undefined ? [payload.currentTask] : payload.tasks;
+		const rawTasks = legacyTask ? [payload.currentTask] : payload.tasks;
 		if (!Array.isArray(rawTasks)) continue;
 		if (rawTasks.length === 0) {
 			if (fallbackTasks.length === 0) return { noTask: true, reason: "no-task" };
@@ -1138,7 +1141,7 @@ function parseRecapResultDetailed(text: string, fallbackTitle?: string, fallback
 		for (const raw of rawTasks) {
 			if (!raw || typeof raw !== "object" || Array.isArray(raw)) { valid = false; break; }
 			const item = raw as Record<string, unknown>;
-			if ((payload.tasks !== undefined || item.status !== undefined) && !["active", "completed", "paused", "blocked"].includes(String(item.status))) { valid = false; break; }
+			if ((!legacyTask || item.status !== undefined) && !["active", "completed", "paused", "blocked"].includes(String(item.status))) { valid = false; break; }
 			if (item.id !== undefined && (typeof item.id !== "string" || !item.id.trim() || item.id.length > 80)) { valid = false; break; }
 			const task = normalizeTask(item);
 			if (!task || (task.id && ids.has(task.id))) { valid = false; break; }
