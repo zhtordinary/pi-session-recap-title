@@ -1421,10 +1421,11 @@ function editedRecapFields(text: string, previousTasks: RecapTask[] = []): Edite
 		if (!/^\s*(?:├─|└─)/u.test(line)) { lines.push(line); continue; }
 		const marker = line.match(/\s+⟦id:([A-Za-z0-9_-]+)⟧\s*$/u);
 		const id = marker ? identities.get(marker[1]) : undefined;
-		if ((marker && (!id || used.has(id))) || (!marker && line.includes("⟦id:"))) return { recap: "" };
+		const content = marker ? line.slice(0, marker.index) : line;
+		if ((marker && (!id || used.has(id))) || content.includes("⟦id:")) return { recap: "" };
 		if (id) used.add(id);
 		rowIds.push(id);
-		lines.push(marker ? line.slice(0, marker.index) : line);
+		lines.push(content);
 	}
 	const parsed = parseTaskFlowText(lines.join("\n"), true);
 	if (!parsed || parsed.tasks.length !== rowIds.length) return { recap: "" };

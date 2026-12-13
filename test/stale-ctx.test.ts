@@ -1084,6 +1084,7 @@ test.each([
 	`○ 任务流转回顾\n├─ 1.A ◐ ${identityMarker("a")}\n└─ 2)部署 ✓ ${identityMarker("b")}`,
 	`○ 任务流转回顾\n├─ 1.A ◐ ${identityMarker("a")}\n└─ 2.A ✓ ${identityMarker("a")}`,
 	`○ 任务流转回顾\n└─ 1.A ◐ ${identityMarker("unknown")}`,
+	`○ 任务流转回顾\n└─ 1.A ${identityMarker("a")} ◐ ${identityMarker("a")}`,
 ])("/recap-view rejects edits with missing, malformed, duplicate or unknown identities", async (edited: string) => {
 	identityBaseline();
 	const stale = { get: () => false };
@@ -1092,6 +1093,32 @@ test.each([
 	await pi.commands["recap-view"]("", makeCtx(stale));
 	expect(pi.appended.filter((entry) => entry.customType === "session-recap-title:result")).toHaveLength(0);
 	expect(notifications.some((message) => message.includes("未保存"))).toBe(true);
+	await pi.handlers["session_shutdown"]({}, makeCtx(stale));
+});
+
+test("marked legacy and Unicode IDs survive a reorder and a status change", async () => {
+	const tasks: SavedTask[] = [
+		{ id: "task-5310349597844962", title: "同名任务", status: "active" },
+		{ id: "历史:任务 🧪", title: "同名任务", status: "paused" },
+	];
+	const edited: SavedTask[] = [{ ...tasks[1], status: "completed" }, { ...tasks[0], title: "已改名" }];
+	expect(await saveEditedTaskFlow(tasks, edited)).toEqual(edited);
+});
+
+test("large marked task lists retain every identity without sequence alignment", async () => {
+	const tasks: SavedTask[] = Array.from({ length: 2000 }, (_, index) => ({ id: `stable-${index}`, title: `${"共同前缀".repeat(20)}${index}`, status: "active" }));
+	entries = [
+		{ id: "e1", type: "message", message: { role: "user", content: "处理任务" } },
+		{ id: "e2", type: "message", message: { role: "assistant", content: "已核对任务。" } },
+		{ id: "r1", type: "custom", customType: "session-recap-title:result", data: { title: "任务流转回顾", tasks, recap: formatTaskFlow("任务流转回顾", tasks), coverageEndEntryId: "e2" } },
+	];
+	const stale = { get: () => false };
+	const { pi } = boot(stale);
+	const edited = tasks.toReversed().map((task) => ({ ...task, title: `${task.title}改` }));
+	editorResult = taggedFlow("任务流转回顾", edited);
+	await pi.commands["recap-view"]("", makeCtx(stale));
+	const saved = pi.appended.filter((entry) => entry.customType === "session-recap-title:result").at(-1)?.data as { tasks: SavedTask[] };
+	expect(saved.tasks).toEqual(edited);
 	await pi.handlers["session_shutdown"]({}, makeCtx(stale));
 });
 
@@ -1107,6 +1134,27 @@ test("an invalid model response and invalid repair cannot advance coverage", asy
 	expect(calls).toBe(2);
 	expect(pi.appended.filter((entry) => entry.customType === "session-recap-title:result")).toHaveLength(0);
 	expect(notifications.some((message) => message.includes("回顾生成失败"))).toBe(true);
+	await pi.handlers["session_shutdown"]({}, makeCtx(stale));
+});
+
+test("a valid repair advances coverage only after validating the repaired result", async () => {
+	identityBaseline();
+	entries.push({ id: "e3", type: "message", message: { role: "user", content: "完成 A" } });
+	entries.push({ id: "e4", type: "message", message: { role: "assistant", content: "已经完成 A 并核对所有必要的检查记录，结果可靠并可以进入下一阶段。" } });
+	let calls = 0;
+	completeSimpleImpl = async () => {
+		calls++;
+		const payload = calls === 1 ? { tasks: [{ id: "a", title: "A", status: "compeleted" }] }
+			: { tasks: [{ id: "a", title: "A 已完成", status: "completed" }] };
+		return { content: [{ type: "text", text: JSON.stringify(payload) }], stopReason: "end" };
+	};
+	const stale = { get: () => false };
+	const { pi } = boot(stale);
+	await pi.commands.recap("", makeCtx(stale));
+	const saved = pi.appended.filter((entry) => entry.customType === "session-recap-title:result").at(-1)?.data as { tasks: SavedTask[]; coverageEndEntryId: string };
+	expect(calls).toBe(2);
+	expect(saved.coverageEndEntryId).toBe("e4");
+	expect(saved.tasks).toEqual([{ ...identityTasks[0], title: "A 已完成", status: "completed" }, ...identityTasks.slice(1)]);
 	await pi.handlers["session_shutdown"]({}, makeCtx(stale));
 });
 
