@@ -1173,7 +1173,7 @@ export function buildRecapPrompt(transcript: string, previousRecap?: RecapResult
 		"- previous-recap 是基线。先原样保留其中仍有效的任务，再根据 conversation-delta 更新；不要从零重写，不要因为新增一句话删除旧任务。\n" +
 		"- tasks 按任务第一次出现的顺序排列；有几个任务就返回几个，不能为了完整而补充不存在的任务。\n" +
 		"- 同一个可独立验收的交付物的细化、修复、验证、继续处理属于同一个任务；同一项目中的另一个独立交付物、阶段或明确的新用户目标要新增节点。不要把整个项目压成一个总任务。\n" +
-		"- 保留上一版 tasks[].id；已有任务改名或变更状态时必须原样复用旧 id。新任务不要写 task-1、task-2 或纯数字这类位置占位 ID；无法可靠判断时省略 id，由程序分配稳定 ID。\n" +
+		"- 保留上一版 tasks[].id；已有任务改名或变更状态时必须原样复用旧 id。仅对明确的新任务省略 id，由程序分配稳定 ID；不要写 task-1、task-2 或纯数字等位置占位 ID。无法判断身份时保留旧任务，不要猜测改名或新增。\n" +
 		"- 每个任务只包含 id、title、status；title 是一行具体的任务流转节点，写清楚做了什么，不写背景、决定、阻塞说明或下一步清单。status 只能是 active、completed、paused、blocked。没有明确完成证据时保持 active。\n" +
 		"- 如果 previous-recap 没有任务且 conversation-delta 也没有可确认任务，返回 {\"title\":\"\",\"tasks\":[]}；这表示没有可显示的任务，不要编造任务。\n" +
 		"- 你只返回维护数据；程序会固定渲染为“○ 标题”下一行起用“├─/└─ 序号.任务”，并追加 rpiv-todo 对齐的状态符号（active=◐、completed=✓、paused=○、blocked=✗）。不要自己返回 recap 字符串或其他排版。\n" +

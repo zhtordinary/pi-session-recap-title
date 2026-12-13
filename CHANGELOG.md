@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.10
+
+- Carry validated task identity markers through Recap editing so reordering, deletion, renaming, and repeated titles retain the intended IDs; confirm mixed deletion and unmarked additions.
+- Resolve mixed weak and missing model IDs without positional array fallback, and give new tasks distinct IDs while retaining legacy saved IDs.
+- Reject malformed, partial, duplicate-ID, and invalid-status model results without advancing coverage; preserve explicitly empty no-op results and legacy wrapped task flows.
+- Keep empty coverage markers from opening a blank Recap editor.
+
 ## 1.0.9
 
 - Preserve parenthesized status words that are part of a task title when the row already has a status glyph, while continuing to read markerless legacy rows.
