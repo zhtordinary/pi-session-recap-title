@@ -916,6 +916,14 @@ function isWeakTaskId(id: string | undefined): boolean {
 	return !id || WEAK_TASK_ID_PATTERN.test(id);
 }
 
+function weakTaskPosition(id: string | undefined): number | undefined {
+	if (!id || !isWeakTaskId(id)) return undefined;
+	const match = id.match(/(\d+)$/u);
+	if (!match) return undefined;
+	const position = Number(match[1]) - 1;
+	return Number.isSafeInteger(position) && position >= 0 ? position : undefined;
+}
+
 export function mergeTaskFlow(previous: RecapTask[], proposed: RecapTask[]): RecapTask[] {
 	if (previous.length === 0) return proposed;
 	const used = new Set<number>();
@@ -931,10 +939,16 @@ export function mergeTaskFlow(previous: RecapTask[], proposed: RecapTask[]): Rec
 				!isWeakTaskId(candidate.id),
 			);
 		});
-		// Weak IDs from pre-1.0.4 model output are positional placeholders. If
-		// the model returned the complete task list, align an explicit weak ID
-		// with the canonical task at the same position; an omitted id remains a
-		// new task and receives a new stable ID below.
+		// Weak IDs are positional placeholders. Prefer their explicit numeric
+		// position even when a model returns only a partial task list; an omitted
+		// id remains a new task because its position is unknowable.
+		if (index < 0) {
+			index = proposed.findIndex((candidate, candidateIndex) => (
+				!used.has(candidateIndex) && weakTaskPosition(candidate.id) === taskIndex
+			));
+		}
+		// If the model returned the complete task list, an in-position weak ID
+		// without a usable numeric suffix still maps to the canonical task.
 		if (index < 0 && proposed.length >= previous.length && !isWeakTaskId(task.id)) {
 			const candidate = proposed[taskIndex];
 			if (candidate?.id && !used.has(taskIndex) && isWeakTaskId(candidate.id)) index = taskIndex;

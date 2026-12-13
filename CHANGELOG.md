@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.6
+
+- Map weak positional task IDs to their explicit task position even when a model returns a partial task list, avoiding duplicate task nodes.
+
 ## 1.0.5
 
 - Ignore empty coverage markers when loading the latest displayable Recap while still advancing the coverage boundary.

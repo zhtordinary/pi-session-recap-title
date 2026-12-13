@@ -74,6 +74,20 @@ test("maps a weak model ID to the canonical task at the same position", () => {
 	expect(merged).toEqual([{ id: previous[0].id, title: "修复恢复后消息乱序", status: "completed" }]);
 });
 
+test("maps a weak positional ID in a partial task list without appending a duplicate", () => {
+	const previous = assignTaskIds([
+		{ title: "修复消息乱序", status: "active" },
+		{ title: "补充恢复验证", status: "active" },
+	]);
+	const merged = mergeTaskFlow(previous, [
+		{ id: "task-2", title: "补充恢复验证并完成", status: "completed" },
+	]);
+	expect(merged).toEqual([
+		previous[0],
+		{ id: previous[1].id, title: "补充恢复验证并完成", status: "completed" },
+	]);
+});
+
 test("still updates a task when model supplies a strong stable ID", () => {
 	const previous = [{ id: "usage-audit", title: "用量审计", status: "active" as const }];
 	const merged = mergeTaskFlow(previous, [{ id: "usage-audit", title: "用量审计并完成验证", status: "completed" }]);
