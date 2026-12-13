@@ -325,3 +325,58 @@ test("accepts a structurally valid task-flow response without JSON wrapping", ()
 		tasks: [{ title: "补齐 Recap 输出校验", status: "active" }],
 	});
 });
+
+test("mixed weak and missing IDs reserve explicit positions without duplicating same-title tasks", () => {
+	for (const status of ["active", "paused", "blocked"] as const) {
+		const previous = [
+			{ id: "stable-a", title: "检验", status },
+			{ id: "stable-b", title: "检验", status: "completed" as const },
+		];
+		for (const proposed of [
+			[{ id: "task-1", title: "检验升级", status }, { title: "检验", status: "completed" as const }],
+			[{ title: "检验", status: "completed" as const }, { id: "task-1", title: "检验升级", status }],
+		]) {
+			expect(assignTaskIds(mergeTaskFlow(previous, proposed), previous)).toEqual([
+				{ ...previous[0], title: "检验升级" }, previous[1],
+			]);
+		}
+	}
+});
+
+test("a new ID-less title never borrows an unrelated old ID by array index", () => {
+	const previous = [{ id: "stable-a", title: "旧任务", status: "active" as const }];
+	const [added] = assignTaskIds([{ title: "新任务", status: "active" }], previous);
+	expect(added.id).toMatch(/^task-h[0-9a-f]{16}/);
+	expect(added.id).not.toBe(previous[0].id);
+});
+
+test("a previously unknown stable ID remains a distinct task even with a repeated title", () => {
+	const previous = [{ id: "stable-a", title: "检验", status: "active" as const }];
+	const added = { id: "stable-b", title: "检验", status: "completed" as const };
+	expect(assignTaskIds(mergeTaskFlow(previous, [added]), previous)).toEqual([previous[0], added]);
+});
+
+test("valid wrapped task text is parsed before a fallback baseline", () => {
+	const previous = [{ id: "stable-a", title: "检验", status: "active" as const }];
+	const result = parseRecapResult(JSON.stringify({ recap: "○ 任务流转回顾\n└─ 1.检验 ✓" }), "任务流转回顾", previous);
+	expect(result?.tasks).toEqual([{ title: "检验", status: "completed" }]);
+});
+
+test("invalid or partial model responses do not silently become the prior baseline", () => {
+	const previous = [{ id: "stable-a", title: "检验", status: "active" as const }];
+	const invalid = [
+		{},
+		{ title: "任务流转回顾" },
+		{ tasks: "not an array" },
+		{ tasks: [{ title: "检验", status: "compeleted" }] },
+		{ tasks: [{ title: "检验", status: "active" }, {}] },
+		{ tasks: [{ id: "stable-a", title: "检验", status: "active" }, { id: "stable-a", title: "部署", status: "active" }] },
+	];
+	for (const payload of invalid) expect(parseRecapResult(JSON.stringify(payload), "任务流转回顾", previous)).toBeUndefined();
+	for (const text of [
+		"○ 任务流转回顾\n├─ 1.检验 ◐\n└─ 2)部署 ✓",
+		"○ 任务流转回顾\n├─ 1.检验 ◐\n└─ 2. ✓",
+	]) expect(parseRecapResult(text, "任务流转回顾", previous)).toBeUndefined();
+	const noOp = parseRecapResult(JSON.stringify({ tasks: [] }), "任务流转回顾", previous);
+	expect(noOp?.tasks).toEqual(previous);
+});
