@@ -26,8 +26,8 @@
  * followed by an ordered tree of task-flow nodes. The model maintains that tree
  * from the previous recap plus user prompts and each turn's final visible answer;
  * thinking blocks, tool calls, and tool results are excluded from the model input.
- * Positional model IDs such as task-1 are normalized at the host boundary so a
- * new task cannot overwrite an earlier task just because the model reused a placeholder ID.
+ * Task matching gives stable IDs and existing titles priority over positional
+ * model IDs such as task-1.
  *
  * Recap model: defaults to the user's currently active model with short prompt
  * cache retention where the provider supports it. This piggybacks on whatever
@@ -907,9 +907,6 @@ function normalizeTasks(value: unknown): RecapTask[] {
 	return value.map(normalizeTask).filter((task): task is RecapTask => Boolean(task));
 }
 
-// Model-generated positional IDs are not identity. A repeated task-1 with a new
-// title is a new node, not an update to the old node.
-// ponytail: weak-ID heuristic; replace with explicit turn lineage if recap schema gains it.
 const WEAK_TASK_ID_PATTERN = /^(?:task[-_ ]?)?\d+$/iu;
 
 function isWeakTaskId(id: string | undefined): boolean {
@@ -926,36 +923,26 @@ function weakTaskPosition(id: string | undefined): number | undefined {
 
 export function mergeTaskFlow(previous: RecapTask[], proposed: RecapTask[]): RecapTask[] {
 	if (previous.length === 0) return proposed;
+	const matches = previous.map(() => -1);
 	const used = new Set<number>();
-	const merged = previous.map((task, taskIndex) => {
-		let index = proposed.findIndex((candidate, candidateIndex) => {
-			if (used.has(candidateIndex)) return false;
-			if (task.title === candidate.title) return true;
-			return Boolean(
-				task.id &&
-				candidate.id &&
-				task.id === candidate.id &&
-				!isWeakTaskId(task.id) &&
-				!isWeakTaskId(candidate.id),
-			);
+	const match = (predicate: (task: RecapTask, candidate: RecapTask, taskIndex: number) => boolean) => {
+		previous.forEach((task, taskIndex) => {
+			if (matches[taskIndex] >= 0) return;
+			const index = proposed.findIndex((candidate, candidateIndex) =>
+				!used.has(candidateIndex) && predicate(task, candidate, taskIndex));
+			if (index < 0) return;
+			matches[taskIndex] = index;
+			used.add(index);
 		});
-		// Weak IDs are positional placeholders. Prefer their explicit numeric
-		// position even when a model returns only a partial task list; an omitted
-		// id remains a new task because its position is unknowable.
-		if (index < 0) {
-			index = proposed.findIndex((candidate, candidateIndex) => (
-				!used.has(candidateIndex) && weakTaskPosition(candidate.id) === taskIndex
-			));
-		}
-		// If the model returned the complete task list, an in-position weak ID
-		// without a usable numeric suffix still maps to the canonical task.
-		if (index < 0 && proposed.length >= previous.length && !isWeakTaskId(task.id)) {
-			const candidate = proposed[taskIndex];
-			if (candidate?.id && !used.has(taskIndex) && isWeakTaskId(candidate.id)) index = taskIndex;
-		}
-		if (index < 0) return task;
-		used.add(index);
-		return { ...task, ...proposed[index], ...(task.id ? { id: task.id } : {}) };
+	};
+	match((task, candidate) => Boolean(task.id && !isWeakTaskId(task.id) && task.id === candidate.id));
+	match((task, candidate) => task.title === candidate.title);
+	// shortcut: weak positions cannot distinguish a rename from a new task; use stable IDs for unambiguous matching.
+	match((_task, candidate, taskIndex) => weakTaskPosition(candidate.id) === taskIndex
+		&& !previous.some((task) => task.title === candidate.title));
+	const merged = previous.map((task, taskIndex) => {
+		const index = matches[taskIndex];
+		return index < 0 ? task : { ...task, ...proposed[index], ...(task.id ? { id: task.id } : {}) };
 	});
 	return [...merged, ...proposed.filter((_task, index) => !used.has(index))];
 }
@@ -973,8 +960,8 @@ export function assignTaskIds(tasks: RecapTask[], previous: RecapTask[] = []): R
 	};
 	return tasks.map((task, index) => {
 		const positional = previous[index]?.id;
-		const preferred = previousByTitle.get(task.title)
-			?? (task.id && !isWeakTaskId(task.id) ? task.id : undefined)
+		const preferred = (task.id && !isWeakTaskId(task.id) ? task.id : undefined)
+			?? previousByTitle.get(task.title)
 			?? (positional && !isWeakTaskId(positional) ? positional : undefined);
 		const id = preferred && !used.has(preferred) ? preferred : generatedId(task.title);
 		used.add(id);

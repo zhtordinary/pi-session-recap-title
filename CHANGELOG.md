@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.7
+
+- Match tasks globally by stable ID, existing title, then explicit weak position so reordered or conflicting output cannot claim another existing task first.
+- Preserve explicit stable IDs when different tasks have the same title; ignore invalid weak positions rather than matching array indexes.
+
 ## 1.0.6
 
 - Map weak positional task IDs to their explicit task position even when a model returns a partial task list, avoiding duplicate task nodes.

@@ -36,7 +36,7 @@ const EXAMPLE_RECAPS = [
 	},
 ];
 
-test("replays the supplied session without letting repeated task-1 erase history", () => {
+test("preserves id-less new tasks across successive recaps", () => {
 	let tasks: Array<{ id?: string; title: string; status: "active" | "completed" | "paused" | "blocked" }> = [];
 	const snapshots = EXAMPLE_RECAPS.map((payload) => {
 		const result = parseRecapResult(JSON.stringify(payload));
@@ -86,6 +86,61 @@ test("maps a weak positional ID in a partial task list without appending a dupli
 		previous[0],
 		{ id: previous[1].id, title: "补充恢复验证并完成", status: "completed" },
 	]);
+});
+
+test("matches a reordered weak position instead of the candidate's array index", () => {
+	const previous = assignTaskIds([
+		{ title: "任务 A", status: "active" },
+		{ title: "任务 B", status: "active" },
+	]);
+	for (const title of ["任务 B", "任务 B 已完成"]) {
+		const tasks = assignTaskIds(mergeTaskFlow(previous, [
+			{ id: "task-2", title, status: "completed" },
+			{ title: "新任务 C", status: "active" },
+		]), previous);
+		expect(tasks).toEqual([
+			previous[0],
+			{ id: previous[1].id, title, status: "completed" },
+			{ id: expect.stringMatching(/^task-[0-9a-f]{16}$/), title: "新任务 C", status: "active" },
+		]);
+	}
+});
+
+test("an existing title takes precedence over a conflicting weak position", () => {
+	const previous = assignTaskIds([
+		{ title: "任务 A", status: "active" },
+		{ title: "任务 B", status: "active" },
+	]);
+	const tasks = assignTaskIds(mergeTaskFlow(previous, [
+		{ id: "task-1", title: "任务 B", status: "completed" },
+	]), previous);
+	expect(tasks).toEqual([previous[0], { ...previous[1], status: "completed" }]);
+});
+
+test("a known strong ID takes precedence over a conflicting existing title", () => {
+	const previous = [
+		{ id: "stable-a", title: "任务 A", status: "active" as const },
+		{ id: "stable-b", title: "任务 B", status: "active" as const },
+	];
+	const tasks = assignTaskIds(mergeTaskFlow(previous, [
+		{ id: "stable-b", title: "任务 A", status: "completed" },
+	]), previous);
+	expect(tasks).toEqual([previous[0], { id: "stable-b", title: "任务 A", status: "completed" }]);
+});
+
+test("invalid weak positions do not replace an existing task by array index", () => {
+	const previous = assignTaskIds([
+		{ title: "任务 A", status: "active" },
+		{ title: "任务 B", status: "active" },
+	]);
+	for (const id of ["task-0", "task-999999999999999999999999"]) {
+		const tasks = assignTaskIds(mergeTaskFlow(previous, [
+			{ id, title: "新任务 C", status: "active" },
+			{ title: "新任务 D", status: "active" },
+		]), previous);
+		expect(tasks.slice(0, 2)).toEqual(previous);
+		expect(tasks.map((task) => task.title)).toEqual(["任务 A", "任务 B", "新任务 C", "新任务 D"]);
+	}
 });
 
 test("still updates a task when model supplies a strong stable ID", () => {
