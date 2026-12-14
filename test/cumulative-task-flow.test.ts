@@ -304,15 +304,13 @@ test("continues to parse status suffixes from legacy rows without glyphs", () =>
 	]);
 });
 
-test("keeps a recap title unless a supported change is explicit", () => {
+test("a title does not change without validated conversation evidence", () => {
 	const previous = "完成 Reader 适配";
 	const title = "Reader 与官方 Pi Web 融合差异核对";
 	const tasks = [{ title: "核对融合差异", status: "completed" }];
-	for (const titleChange of [undefined, "status", "clarify"]) {
-		const result = parseRecapResult(JSON.stringify({ title, tasks, titleChange }), previous);
-		expect(result?.title).toBe(titleChange === "clarify" ? title : previous);
-		expect(result?.tasks).toEqual(tasks);
-	}
+	const result = parseRecapResult(JSON.stringify({ title, tasks, titleEvidence: "unverified" }), previous);
+	expect(result?.title).toBe(previous);
+	expect(result?.tasks).toEqual(tasks);
 	expect(parseRecapResult(`○ ${title}\n└─ 1.核对融合差异 ✓`, previous)?.title).toBe(previous);
 });
 

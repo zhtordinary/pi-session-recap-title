@@ -13,10 +13,26 @@ credentials.
 ## Session titles
 
 The first completed turn provides a short title centered on the user's concrete
-goal and recognizable terms. Later recaps keep that title while the task list
-tracks progress, verification, and follow-up work. Recap can propose a new
-title when the main goal changes or the existing title needs clarification.
-Manual session names and explicit edits to Recap titles remain authoritative.
+goal and recognizable terms. Recap retains a title that still identifies the
+main goal. An automatic title can change when the user changes that goal or
+when the current title points to a side discussion or describes the goal
+poorly. A change must cite a user turn with a visible final answer. Manual
+session names and explicitly edited Recap headings are protected separately.
+
+## Task flow and coverage
+
+A feasibility question or proposed plan does not start the work it describes.
+A delivered assessment can be a completed task of its own. Task changes cite
+a final visible answer that supports the scope and status; a request or
+promise alone does not establish that execution has begun.
+
+Each update reads new turns on the current branch and a bounded selection of
+covered evidence about the main goal and unresolved tasks. Covered evidence
+can correct an automatic title or close an existing task by stable ID. It
+cannot create or reopen tasks or move the coverage boundary. The extension
+appends Recap entries during normal updates; it does not rewrite historical
+messages or run a migration. With no new delta, `/recap` opens the saved
+Recap instead of regenerating it.
 
 ## Editing a Recap
 
@@ -31,8 +47,10 @@ saved tasks.
 
 Model updates use stable IDs first, matching titles next and explicit weak
 position IDs last. A weak position alone cannot reliably distinguish a rename
-from a new task. Invalid or incomplete model results are repaired or rejected
-without advancing their coverage boundary; legacy saved entries remain readable.
+from a new task. Malformed results and unsupported evidence references get a
+bounded repair pass. Only validated results advance coverage, and evidence
+references are not stored in the display format. Legacy saved entries remain
+readable.
 
 ## Requirements
 

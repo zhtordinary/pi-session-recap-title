@@ -130,15 +130,9 @@ function makeCtx(stale: { get: () => boolean }) {
 	};
 }
 
-const GOOD_RECAP = JSON.stringify({
-	context: "修复扩展 bug",
-	currentTask: { title: "修复 stale ctx", status: "active", summary: "加守卫", next: "验证" },
-	tasks: [{ title: "修复 stale ctx", status: "active", summary: "加守卫" }],
-	next: "跑测试验证",
-	title: "修复会话回顾扩展 stale ctx 问题",
-});
-
 const GOOD_TITLE = "修复会话回顾扩展 stale ctx 问题";
+const goodRecap = (evidence: string) => JSON.stringify({ title: GOOD_TITLE, tasks: [{ title: "修复 stale ctx", status: "active", evidence }] });
+const GOOD_RECAP = goodRecap("e2");
 
 function createPi() {
 	const handlers: Record<string, (event: unknown, ctx: unknown) => Promise<void>> = {};
@@ -272,7 +266,7 @@ test("next recap receives previous task flow and only new conversation delta", a
 	];
 	completeSimpleImpl = async () => ({
 		content: [{ type: "text", text: JSON.stringify({ title: "项目功能：初始任务", tasks: [
-			{ title: "新增任务", status: "active" },
+			{ title: "新增任务", status: "active", evidence: "a2" },
 		] }) }],
 		stopReason: "end",
 		usage: { input_tokens: 10, output_tokens: 20 },
@@ -282,8 +276,10 @@ test("next recap receives previous task flow and only new conversation delta", a
 	await pi.commands["recap"]("", makeCtx(stale));
 	expect(lastRecapPrompt).toContain("<previous-recap>");
 	expect(lastRecapPrompt).toContain("初始任务");
-	expect(lastRecapPrompt).toContain("<conversation-delta>");
-	expect(lastRecapPrompt).toContain("新增任务证据");
+	const delta = lastRecapPrompt.split("<conversation-delta>\n")[1]?.split("\n</conversation-delta>")[0];
+	expect(delta).toContain("新增任务证据");
+	expect(delta).not.toContain("已完成初始任务");
+	expect(lastRecapPrompt).toContain("已完成初始任务");
 	const recapEntry = pi.appended.find((entry) => entry.customType === "session-recap-title:result");
 	expect((recapEntry?.data as { revision?: number }).revision).toBe(2);
 	expect((recapEntry?.data as { recap?: string }).recap).toContain("├─ 1.初始任务");
@@ -552,7 +548,7 @@ test("manual /recap editing preserves literal suffixes and repeated task IDs", a
 		{ id: "stable-b", title: "同名任务（进行中）", status: "completed" },
 	];
 	completeSimpleImpl = async () => ({
-		content: [{ type: "text", text: JSON.stringify({ title: "会话任务回顾", tasks }) }], stopReason: "end",
+		content: [{ type: "text", text: JSON.stringify({ title: "会话任务回顾", tasks: tasks.map(task => ({ ...task, evidence: "e2" })) }) }], stopReason: "end",
 	});
 	const stale = { get: () => false };
 	const { pi } = boot(stale);
@@ -694,11 +690,11 @@ test("手动 Recap 可在没有新有效问题时给未命名会话起标题", a
 			timestamp: new Date().toISOString(),
 			// Meaningful activity (>=30 chars) so captureAnchor succeeds — the
 			// gate under test is the effective-question count, not activity.
-			message: { role: "assistant", content: "好的，我继续处理这个任务，先检查相关代码文件，然后定位问题并修复，最后运行测试验证结果是否正确。" },
+			message: { role: "assistant", content: "已经继续处理这个任务并检查了相关代码，正在定位问题；修复、测试与最终验收尚未完成。" },
 		},
 	];
 	completeSimpleImpl = async () => ({
-		content: [{ type: "text", text: GOOD_RECAP }],
+		content: [{ type: "text", text: goodRecap("a1") }],
 		stopReason: "end",
 		usage: { input_tokens: 10, output_tokens: 20 },
 	});
@@ -852,7 +848,7 @@ test("多个有效问题仍能生成自动 recap", async () => {
 		},
 	];
 	completeSimpleImpl = async () => ({
-		content: [{ type: "text", text: GOOD_RECAP }],
+		content: [{ type: "text", text: goodRecap("a3") }],
 		stopReason: "end",
 		usage: { input_tokens: 10, output_tokens: 20 },
 	});
@@ -872,8 +868,8 @@ test("一个有效问题即使最终回答很短也触发自动 recap", async ()
 		{ id: "u1", type: "message", message: { role: "user", content: "短问题一" } },
 		{ id: "a1", type: "message", message: { role: "assistant", content: "好" } },
 	];
-	completeSimpleImpl = async () => ({
-		content: [{ type: "text", text: GOOD_RECAP }],
+	completeSimpleImpl = async (prompt = "") => ({
+		content: [{ type: "text", text: prompt.includes("<conversation-delta>") ? '{"title":"","tasks":[]}' : GOOD_TITLE }],
 		stopReason: "end",
 	});
 	const stale = { get: () => false };
@@ -933,7 +929,7 @@ test("一个有效问题立即创建自动 recap anchor", async () => {
 		},
 	];
 	completeSimpleImpl = async () => ({
-		content: [{ type: "text", text: GOOD_RECAP }],
+		content: [{ type: "text", text: goodRecap("a1") }],
 		stopReason: "end",
 		usage: { input_tokens: 10, output_tokens: 20 },
 	});
@@ -962,7 +958,7 @@ test("有效问题触发时不因首个标题请求占用锁而丢失", async ()
 			});
 		}
 		return {
-			content: [{ type: "text", text: GOOD_RECAP }],
+			content: [{ type: "text", text: goodRecap("a3") }],
 			stopReason: "end",
 			usage: { input_tokens: 10, output_tokens: 20 },
 		};
@@ -1025,13 +1021,15 @@ test.each(["recap-view", "recap"])("/%s preserves marked IDs through reorder, de
 	identityBaseline();
 	const stale = { get: () => false };
 	const { pi } = boot(stale);
-	completeSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title: "任务流转回顾", tasks: identityTasks }) }], stopReason: "end" });
+	let calls = 0;
+	completeSimpleImpl = async () => { calls++; throw new Error("covered history must not start generation"); };
 	let editorPrefill = "";
 	editorImpl = async (_title, prefill) => {
 		editorPrefill = prefill;
 		return taggedFlow("任务流转回顾", [identityTasks[2], identityTasks[0]]);
 	};
 	await pi.commands[command]("", makeCtx(stale));
+	expect(calls).toBe(0);
 	for (const task of identityTasks) expect(editorPrefill).toContain(identityMarker(task.id));
 	const results = pi.appended.filter((entry) => entry.customType === "session-recap-title:result");
 	const saved = results.at(-1)?.data as { tasks: SavedTask[]; recap: string };
@@ -1041,7 +1039,7 @@ test.each(["recap-view", "recap"])("/%s preserves marked IDs through reorder, de
 	entries.push({ id: "e4", type: "message", message: { role: "assistant", content: "已经完成 A 并检查了相关结果和最终状态，确认所有具体验证步骤均已通过。" } });
 	await pi.handlers["session_shutdown"]({}, makeCtx(stale));
 	const next = boot(stale);
-	completeSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title: "任务流转回顾", tasks: [{ id: "a", title: "A 已完成", status: "completed" }] }) }], stopReason: "end" });
+	completeSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title: "任务流转回顾", tasks: [{ id: "a", title: "A 已完成", status: "completed", evidence: "e4" }] }) }], stopReason: "end" });
 	await next.pi.commands.recap("", makeCtx(stale));
 	const updated = next.pi.appended.filter((entry) => entry.customType === "session-recap-title:result").at(-1)?.data as { tasks: SavedTask[] };
 	expect(updated.tasks).toEqual([identityTasks[2], { id: "a", title: "A 已完成", status: "completed" }]);
@@ -1144,8 +1142,8 @@ test("a valid repair advances coverage only after validating the repaired result
 	let calls = 0;
 	completeSimpleImpl = async () => {
 		calls++;
-		const payload = calls === 1 ? { tasks: [{ id: "a", title: "A", status: "compeleted" }] }
-			: { tasks: [{ id: "a", title: "A 已完成", status: "completed" }] };
+		const payload = calls === 1 ? { tasks: [{ id: "a", title: "A", status: "compeleted", evidence: "e4" }] }
+			: { tasks: [{ id: "a", title: "A 已完成", status: "completed", evidence: "e4" }] };
 		return { content: [{ type: "text", text: JSON.stringify(payload) }], stopReason: "end" };
 	};
 	const stale = { get: () => false };

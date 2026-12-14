@@ -20,7 +20,7 @@ const stream = (model, _context, options) => {
   return { result: async () => {
     const payload = { model: model.id, service_tier: "priority" };
     bodies.push(await options.onPayload(payload, model) ?? payload);
-    return { content: [{ type: "text", text: JSON.stringify({ title: "验证模型推理强度配置", tasks: [{ title: "验证推理等级", status: "active" }] }) }], stopReason: "end" };
+    return { content: [{ type: "text", text: JSON.stringify({ title: "验证模型推理强度配置", tasks: [{ title: "验证推理等级", status: "completed", evidence: "a1" }] }) }], stopReason: "end" };
   } };
 };
 registerApiProvider({ api: "recap-test-api", stream, streamSimple: stream }, "recap-thinking-test");

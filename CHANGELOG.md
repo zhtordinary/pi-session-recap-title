@@ -2,10 +2,12 @@
 
 ## 1.0.10
 
+- Keep feasibility and planning distinct from execution. Tie task changes to visible answers and use bounded evidence from the current branch to close tasks whose delivery was missed.
+- Keep automatic titles on the main goal and correct titles that drifted to a side discussion. Preserve manual session names and edited Recap headings.
 - Carry validated task identity markers through Recap editing so reordering, deletion, renaming, and repeated titles retain the intended IDs; confirm mixed deletion and unmarked additions.
 - Resolve mixed weak and missing model IDs without positional array fallback, and give new tasks distinct IDs while retaining legacy saved IDs.
-- Reject malformed, partial, duplicate-ID, and invalid-status model results without advancing coverage; preserve explicitly empty no-op results and legacy wrapped task flows.
-- Keep empty coverage markers from opening a blank Recap editor.
+- Reject malformed, partial, duplicate-ID, invalid-status, and unsupported evidence results without advancing coverage. Preserve empty no-op results and existing saved Recaps.
+- Open the saved Recap without another model call when there is no new delta; do not display a blank editor for an empty marker.
 
 ## 1.0.9
 

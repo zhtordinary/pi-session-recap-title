@@ -31,7 +31,9 @@ const setThinkingLevel = (thinkingLevel: "auto" | "low") => fs.writeFileSync(`${
 setThinkingLevel("low");
 
 const GOOD_TITLE = "侬好测试标题生成";
-const GOOD_RECAP = JSON.stringify({ title: GOOD_TITLE, tasks: [{ title: "测试任务", status: "active" }] });
+const goodRecap = (evidence = "a1") => JSON.stringify({ title: GOOD_TITLE, tasks: [{ title: "测试任务", status: "completed", evidence }] });
+const GOOD_RECAP = goodRecap();
+const recapDelta = (prompt: string) => prompt.split("<conversation-delta>\n")[1]?.split("\n</conversation-delta>")[0] ?? "";
 
 type CallKind = "title" | "recap";
 let completeSimpleImpl: (signal?: AbortSignal, kind?: CallKind) => Promise<unknown>;
@@ -109,7 +111,7 @@ let entries: Array<{
 	type: string;
 	customType?: string;
 	data?: unknown;
-	message?: { role: string; content: unknown };
+	message?: { role: string; content: unknown; stopReason?: string };
 }> = [];
 
 const sessionNames: string[] = [];
@@ -419,12 +421,14 @@ test("automatic recap uses a stable short-cache session key for each turn", asyn
 		{ id: "u2", type: "message", message: { role: "user", content: "第二轮有效问题" } },
 		{ id: "a2", type: "message", message: { role: "assistant", content: "第二轮回答已经完成并确认结果正常。" } },
 	);
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: goodRecap("a2") }], stopReason: "end" });
 	await handlers["agent_settled"]({ type: "agent_settled" }, ctx);
 	await new Promise((r) => setTimeout(r, 100));
 	expect(recapCalls).toBe(2);
 	expect(lastRecapOptions.sessionId).toBe(cacheSessionId);
-	expect(lastRecapPrompt).toContain("第二轮有效问题");
-	expect(lastRecapPrompt).not.toContain("第一轮有效问题");
+	expect(recapDelta(lastRecapPrompt)).toContain("第二轮有效问题");
+	expect(recapDelta(lastRecapPrompt)).not.toContain("第一轮有效问题");
+	expect(lastRecapPrompt).toContain("第一轮有效问题");
 	await handlers["session_shutdown"]({}, ctx);
 });
 
@@ -441,7 +445,7 @@ test("normalizes a single title separator to fullwidth punctuation", async () =>
 		usage: { input_tokens: 5, output_tokens: 8 },
 	});
 	recapSimpleImpl = async () => ({
-		content: [{ type: "text", text: JSON.stringify({ title: "haitao hub reader：修复标题生成", tasks: [{ title: "修复标题生成", status: "active" }] }) }],
+		content: [{ type: "text", text: JSON.stringify({ title: "haitao hub reader：修复标题生成", tasks: [{ title: "修复标题生成", status: "completed", evidence: "a1" }] }) }],
 		stopReason: "end",
 	});
 	const { handlers, ctx } = boot();
@@ -482,7 +486,7 @@ test("accepts mixed Latin/CJK title with punctuation", async () => {
 		stopReason: "end",
 	});
 	recapSimpleImpl = async () => ({
-		content: [{ type: "text", text: JSON.stringify({ title: "Pi-Web Reader：修复会话标题", tasks: [{ title: "修复会话标题", status: "active" }] }) }],
+		content: [{ type: "text", text: JSON.stringify({ title: "Pi-Web Reader：修复会话标题", tasks: [{ title: "修复会话标题", status: "completed", evidence: "a1" }] }) }],
 		stopReason: "end",
 	});
 	const { handlers, ctx } = boot();
@@ -679,12 +683,14 @@ test("manual rename after auto title is not overwritten by later recap", async (
 		{ id: "t1", type: "custom", customType: "session-recap-title:title", data: { title: GOOD_TITLE } },
 		{ id: "u1", type: "message", message: { role: "user", content: "首个任务" } },
 		{ id: "a1", type: "message", message: { role: "assistant", content: "首个任务已经完成并确认结果正常，同时保留足够的执行结果用于后续回顾。" } },
+		{ id: "u2", type: "message", message: { role: "user", content: "首个任务已结束，这个会话现在用来处理后续项目。" } },
+		{ id: "a2", type: "message", message: { role: "assistant", content: "已切换并实际开始处理后续项目，现在正在逐项核对输入，尚未完成这项工作。" } },
 	];
 	const { commands, handlers, ctx } = boot();
 	await handlers["session_start"]({ type: "session_start", reason: "startup" }, ctx);
 	currentSessionName = "用户自定义标题";
 	recapSimpleImpl = async () => ({
-		content: [{ type: "text", text: JSON.stringify({ title: "后续项目：不应覆盖用户标题", titleChange: "scope", tasks: [{ title: "后续任务", status: "active" }] }) }],
+		content: [{ type: "text", text: JSON.stringify({ title: "后续项目：不应覆盖用户标题", titleEvidence: "u2", tasks: [{ title: "后续任务", status: "active", evidence: "a2" }] }) }],
 		stopReason: "end",
 	});
 	await commands["recap"]("", ctx);
@@ -711,7 +717,7 @@ test("saved Recap keeps existing task IDs when a weak position conflicts with a 
 		{ id: "a2", type: "message", message: { role: "assistant", content: "任务 B 已经完成并验证，任务 A 继续进行；已经核对每项记录，确认任务身份和状态均需要保留。" } },
 	];
 	recapSimpleImpl = async () => ({
-		content: [{ type: "text", text: JSON.stringify({ title, tasks: [{ id: "task-1", title: "任务 B", status: "completed" }] }) }],
+		content: [{ type: "text", text: JSON.stringify({ title, tasks: [{ id: "task-1", title: "任务 B", status: "completed", evidence: "a2" }] }) }],
 		stopReason: "end",
 	});
 	const { commands, handlers, ctx } = boot();
@@ -744,7 +750,7 @@ test("saved Recap updates the intended same-title task by weak position", async 
 		{ id: "a2", type: "message", message: { role: "assistant", content: "第二个同名任务已经完成并核对，第一项仍在进行；两个任务的状态与身份均须分别保留。" } },
 	];
 	recapSimpleImpl = async () => ({
-		content: [{ type: "text", text: JSON.stringify({ title, tasks: [{ id: "task-2", title: "同名任务", status: "completed" }] }) }],
+		content: [{ type: "text", text: JSON.stringify({ title, tasks: [{ id: "task-2", title: "同名任务", status: "completed", evidence: "a2" }] }) }],
 		stopReason: "end",
 	});
 	const { commands, handlers, ctx } = boot();
@@ -772,7 +778,7 @@ test("a legacy numeric hash ID survives Recap reload and a later rename", async 
 		{ id: "a2", type: "message", message: { role: "assistant", content: "任务621已经完成并验证，旧的任务标识保持不变，回顾需要保存最终状态和名称。" } },
 	];
 	recapSimpleImpl = async () => ({
-		content: [{ type: "text", text: JSON.stringify({ title, tasks: [{ id, title: "任务621已完成", status: "completed" }] }) }],
+		content: [{ type: "text", text: JSON.stringify({ title, tasks: [{ id, title: "任务621已完成", status: "completed", evidence: "a2" }] }) }],
 		stopReason: "end",
 	});
 	const { commands, handlers, ctx } = boot();
@@ -812,9 +818,11 @@ test("empty coverage markers keep the prior non-empty Recap as baseline", async 
 			customType: "session-recap-title:result",
 			data: { recap: "", title: "", tasks: [], revision: 2, coverageEndEntryId: "a2" },
 		},
+		{ id: "u3", type: "message", message: { role: "user", content: "再核对新任务的收尾。" } },
+		{ id: "a3", type: "message", message: { role: "assistant", content: "新任务已经收尾并完成检查，最新一轮已经确认所有必要结果和验收项。" } },
 	];
 	recapSimpleImpl = async () => ({
-		content: [{ type: "text", text: JSON.stringify({ title: oldTitle, tasks: [{ id: "new-task", title: "新任务", status: "completed" }] }) }],
+		content: [{ type: "text", text: JSON.stringify({ title: oldTitle, tasks: [{ id: "new-task", title: "新任务", status: "completed", evidence: "a3" }] }) }],
 		stopReason: "end",
 	});
 	const { commands, handlers, ctx } = boot();
@@ -836,7 +844,7 @@ test("long Recap input is processed in contiguous saved windows", async () => {
 	recapSimpleImpl = async () => ({
 		content: [{ type: "text", text: JSON.stringify({
 			title: "长会话任务流转",
-			tasks: [{ id: `window-${recapCalls}`, title: `回顾窗口 ${recapCalls}`, status: "completed" }],
+			tasks: [{ id: `window-${recapCalls}`, title: `回顾窗口 ${recapCalls}`, status: "completed", evidence: /Assistant \[([^\]]+)\]/u.exec(recapDelta(lastRecapPrompt))?.[1] }],
 		}) }],
 		stopReason: "end",
 	});
@@ -871,7 +879,7 @@ test("Recap keeps the first title through verification, landing and cleanup", as
 		);
 		const tasks = [{ id: "message-order", title, status: index === 2 ? "completed" : "active" }];
 		recapSimpleImpl = async () => ({
-			content: [{ type: "text", text: JSON.stringify({ title: `完成${step}`, tasks }) }],
+			content: [{ type: "text", text: JSON.stringify({ title: `完成${step}`, tasks: tasks.map(task => ({ ...task, evidence: `a${index + 2}` })) }) }],
 			stopReason: "end",
 		});
 		await commands["recap"]("", ctx);
@@ -898,7 +906,7 @@ test("Recap can rename an automatic title when the user changes the main goal", 
 			data: {
 				recap: `○ ${GOOD_TITLE}\n└─ 1.首个任务 ✓`,
 				title: GOOD_TITLE,
-				tasks: [{ id: "task-1", title: "首个任务", status: "completed" }],
+				tasks: [{ id: "first-task", title: "首个任务", status: "completed" }],
 				coverageEndEntryId: "a1",
 				revision: 1,
 			},
@@ -907,11 +915,11 @@ test("Recap can rename an automatic title when the user changes the main goal", 
 		{ id: "a2", type: "message", message: { role: "assistant", content: "已切换到历史账期缺证修复，先检查关闭账号的账期数据和缺证状态。" } },
 	];
 	const tasks = [
-		{ id: "task-1", title: "首个任务", status: "completed" },
-		{ id: "billing-evidence", title: newTitle, status: "active" },
+		{ id: "first-task", title: "首个任务", status: "completed" },
+		{ id: "billing-evidence", title: newTitle, status: "active", evidence: "a2" },
 	];
 	recapSimpleImpl = async () => ({
-		content: [{ type: "text", text: JSON.stringify({ title: newTitle, titleChange: "scope", tasks }) }],
+		content: [{ type: "text", text: JSON.stringify({ title: newTitle, titleEvidence: "u2", tasks }) }],
 		stopReason: "end",
 	});
 	const { commands, handlers, ctx } = boot();
@@ -925,7 +933,7 @@ test("Recap can rename an automatic title when the user changes the main goal", 
 			{ id: "billing-evidence", title: newTitle, status: "active" },
 		],
 	});
-	expect(result?.data).not.toHaveProperty("titleChange");
+	expect(result?.data).not.toHaveProperty("titleEvidence");
 	expect(lastRecapPrompt).toContain("改做 CPA 历史账期缺证修复");
 	expect(lastRecapPrompt).toContain("首个任务");
 	expect(sessionNames).toEqual([newTitle]);
@@ -1028,8 +1036,7 @@ for (const protection of ["automatic", "manual session name during request", "ma
 			};
 			await commands["recap"]("", ctx);
 			const saved = appendedData.filter(({ customType }) => customType === "session-recap-title:result").at(-1)?.data;
-			const delta = lastRecapPrompt.split("<conversation-delta>\n")[1]?.split("\n</conversation-delta>")[0];
-			expect({ saved, name: currentSessionName, deltaContainsHistory: delta?.includes("机制图已交付"), historyUnmodified: JSON.stringify(entries.slice(0, savedLength)) === before }).toEqual({
+			expect({ saved, name: currentSessionName, deltaContainsHistory: recapDelta(lastRecapPrompt).includes("机制图已交付"), historyUnmodified: JSON.stringify(entries.slice(0, savedLength)) === before }).toEqual({
 				saved: expect.objectContaining({ title: heading === manual ? manual : title, tasks: [
 					{ id: "batch", title: "评估批量改名可行性", status: "completed" },
 					{ ...tasks[1], status: "completed" }, tasks[2],
@@ -1047,6 +1054,61 @@ for (const protection of ["automatic", "manual session name during request", "ma
 		}
 	});
 }
+
+test.each([
+	{ title: "从已覆盖回答凭空新增", status: "completed", evidence: "a-covered" },
+	{ id: "done", title: "用已覆盖回答重开", status: "active", evidence: "a-covered" },
+	{ id: "open", title: "用取消的回复结项", status: "completed", evidence: "a-aborted" },
+	{ id: "open", title: "用不存在的回复结项", status: "completed", evidence: "a-unknown" },
+])("Recap rejects unsupported task evidence: $title", async (patch) => {
+	const title = "导出诊断报告";
+	const tasks = [{ id: "done", title: "整理诊断数据", status: "completed" }, { id: "open", title, status: "active" }];
+	currentSessionName = title;
+	entries = [
+		{ id: "u-covered", type: "message", message: { role: "user", content: "整理诊断数据并导出报告。" } },
+		{ id: "a-covered", type: "message", message: { role: "assistant", content: "诊断数据已整理，报告正在生成。" } },
+		{ id: "r1", type: "custom", customType: "session-recap-title:result", data: { title, tasks, recap: `○ ${title}\n└─ 1.${title} ◐`, coverageEndEntryId: "a-covered" } },
+		{ id: "u-check", type: "message", message: { role: "user", content: "查看导出状态。" } },
+		{ id: "a-aborted", type: "message", message: { role: "assistant", stopReason: "aborted", content: "中断前的未确认报告" } },
+		{ id: "a-check", type: "message", message: { role: "assistant", content: "已经核对导出的实际状态，报告仍在生成，没有交付或验收完成的证据。" } },
+	];
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: [patch] }) }], stopReason: "end" });
+	const { commands, handlers, ctx } = boot();
+	try {
+		await handlers["session_start"]({}, ctx);
+		await commands.recap("", ctx);
+		expect(recapCalls).toBe(2);
+		expect(lastRecapPrompt).toContain("Assistant [a-covered]");
+		expect(lastRecapPrompt).toContain("Assistant [a-check]");
+		expect(lastRecapPrompt.split("<invalid-output>")[0]).not.toContain("中断前的未确认报告");
+		expect(appendedData.filter(({ customType }) => customType === "session-recap-title:result")).toEqual([]);
+		expect(currentSessionName).toBe(title);
+	} finally {
+		await handlers["session_shutdown"]({}, ctx);
+	}
+});
+
+test("an automatic title can be corrected without inventing a task", async () => {
+	const old = "通用咨询讨论";
+	const title = "发票对账可行性评估";
+	currentSessionName = old;
+	sessionNames.length = 0;
+	entries = [
+		{ id: "t1", type: "custom", customType: "session-recap-title:title", data: { title: old } },
+		{ id: "u1", type: "message", message: { role: "user", content: "只讨论发票对账能否自动化，不需要执行。" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "可以读取发票和账单的共同字段作初步匹配；目前只讨论可行性，没有执行任何对账。" } },
+	];
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, titleEvidence: "u1", tasks: [] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.commands.recap("", f.ctx);
+		expect(sessionNames).toEqual([title]);
+		expect(appendedData.find(({ customType }) => customType === "session-recap-title:result")?.data).toMatchObject({ recap: "", tasks: [], title, coverageEndEntryId: "a1" });
+	} finally {
+		await f.handlers.session_shutdown({}, f.ctx);
+	}
+});
 
 test("repairs an invalid Recap response before consuming automatic retry", async () => {
 	sessionNames.length = 0;
@@ -1118,7 +1180,7 @@ test("recap title accepts a direct concise title", async () => {
 		usage: { input_tokens: 5, output_tokens: 3 },
 	});
 	recapSimpleImpl = async () => ({
-		content: [{ type: "text", text: JSON.stringify({ title: "修复扩展问题并完成验证", tasks: [{ title: "侬好测试", status: "active" }] }) }],
+		content: [{ type: "text", text: JSON.stringify({ title: "修复扩展问题并完成验证", tasks: [{ title: "侬好测试", status: "active", evidence: "a1" }] }) }],
 		stopReason: "end",
 	});
 	const { handlers, ctx } = boot();
