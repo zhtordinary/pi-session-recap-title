@@ -16,8 +16,10 @@ The first completed turn provides a short title centered on the user's concrete
 goal and recognizable terms. Recap retains a title that still identifies the
 main goal. An automatic title can change when the user changes that goal or
 when the current title points to a side discussion or describes the goal
-poorly. A change must cite a user turn with a visible final answer. Manual
-session names and explicitly edited Recap headings are protected separately.
+poorly. A change must cite an effective user request backed by a visible final
+answer. If a later turn only says to continue, its final answer supports the
+request it continues. Manual session names and explicitly edited Recap headings
+are protected separately.
 
 ## Task flow and coverage
 

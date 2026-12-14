@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.11
+
+- Link a final answer that follows “continue” to its effective user request so that a supported title correction is accepted, including across a Recap coverage boundary.
+
 ## 1.0.10
 
 - Keep feasibility and planning distinct from execution. Tie task changes to visible answers and use bounded evidence from the current branch to close tasks whose delivery was missed.
