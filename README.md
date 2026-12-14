@@ -22,9 +22,10 @@ session names and explicitly edited Recap headings are protected separately.
 ## Task flow and coverage
 
 A feasibility question or proposed plan does not start the work it describes.
-A delivered assessment can be a completed task of its own. Task changes cite
-a final visible answer that supports the scope and status; a request or
-promise alone does not establish that execution has begun.
+When the user explicitly requests an independent assessment and receives it,
+Recap records that assessment as completed, without marking the proposed work
+as started. Task changes cite a final visible answer that supports the scope
+and status.
 
 Each update reads new turns on the current branch and a bounded selection of
 covered evidence about the main goal and unresolved tasks. Covered evidence

@@ -953,18 +953,27 @@ test("Recap separates feasibility from execution without handing the main title 
 		{ id: "r1", type: "custom", customType: "session-recap-title:result", data: {
 			title, tasks: [main], recap: `○ ${title}\n└─ 1.${title} ◐`, revision: 1, coverageEndEntryId: "a-main",
 		} },
-		{ id: "u-inquiry", type: "message", message: { role: "user", content: "插问一下：能否批量更新示例标题？先评估，不要执行。" } },
-		{ id: "a-inquiry", type: "message", message: { role: "assistant", content: "已完成可行性评估并给出清单；没有执行任何改名，请确认后再开始。" } },
+		{ id: "u-chat", type: "message", message: { role: "user", content: "插问一下：能否批量更新示例标题？先不用评估，也不要执行。" } },
+		{ id: "a-chat", type: "message", message: { role: "assistant", content: "原则上可以；当前没有调查可行性，也没有开始改名。需要时再安排独立评估。" } },
 	];
 	const latest = () => appendedData.filter((entry) => entry.customType === "session-recap-title:result").at(-1)?.data;
 	const answer = (value: unknown) => ({ content: [{ type: "text", text: JSON.stringify(value) }], stopReason: "end" });
-	recapSimpleImpl = async () => lastRecapPrompt.includes("<invalid-output>")
-		? answer({ title, tasks: [{ title: assessment, status: "completed", evidence: "a-inquiry" }] })
-		: answer({ title: delivery, titleChange: "scope", titleEvidence: "a-inquiry", tasks: [{ title: delivery, status: "active", evidence: "u-inquiry" }] });
+	recapSimpleImpl = async () => answer({ title, tasks: [] });
 	const { commands, handlers, ctx } = boot();
 	try {
 		await handlers["session_start"]({}, ctx);
 		await commands["recap"]("", ctx);
+		expect(latest()).toMatchObject({ title, tasks: [main], coverageEndEntryId: "a-chat" });
+		entries.push(
+			{ id: "u-inquiry", type: "message", message: { role: "user", content: "请单独交付一份可行性评估及检查清单，但不要执行批量改名。" } },
+			{ id: "a-inquiry", type: "message", message: { role: "assistant", content: "已完成可行性评估并交付检查清单；没有执行任何改名，请确认后再开始。" } },
+		);
+		recapSimpleImpl = async () => lastRecapPrompt.includes("<invalid-output>")
+			? answer({ title, tasks: [{ title: assessment, status: "completed", evidence: "a-inquiry" }] })
+			: answer({ title: delivery, titleChange: "scope", titleEvidence: "a-inquiry", tasks: [{ title: delivery, status: "active", evidence: "u-inquiry" }] });
+		await commands["recap"]("", ctx);
+		expect(lastRecapPrompt).toContain("必须为这项实际工作新增或结项为 completed");
+		expect(lastRecapPrompt).toContain("未交付独立成果则不新增");
 		const feasibility = { name: currentSessionName, saved: latest() };
 		entries.push(
 			{ id: "u-start", type: "message", message: { role: "user", content: "同意，开始实际批量更新示例标题，但会话主任务仍是消息顺序修复。" } },
