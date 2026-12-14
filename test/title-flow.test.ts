@@ -932,6 +932,122 @@ test("Recap can rename an automatic title when the user changes the main goal", 
 	await handlers["session_shutdown"]({}, ctx);
 });
 
+test("Recap separates feasibility from execution without handing the main title to the side question", async () => {
+	const title = "消息恢复顺序修复";
+	const main = { id: "main", title, status: "active" };
+	const delivery = "批量更新示例标题";
+	const assessment = "评估批量更新示例标题的可行性";
+	currentSessionName = title;
+	sessionNames.length = 0;
+	entries = [
+		{ id: "u-main", type: "message", message: { role: "user", content: "请修复消息恢复后的顺序问题。" } },
+		{ id: "a-main", type: "message", message: { role: "assistant", content: "已开始检查恢复后的排序，下一步重现乱序。" } },
+		{ id: "r1", type: "custom", customType: "session-recap-title:result", data: {
+			title, tasks: [main], recap: `○ ${title}\n└─ 1.${title} ◐`, revision: 1, coverageEndEntryId: "a-main",
+		} },
+		{ id: "u-inquiry", type: "message", message: { role: "user", content: "插问一下：能否批量更新示例标题？先评估，不要执行。" } },
+		{ id: "a-inquiry", type: "message", message: { role: "assistant", content: "已完成可行性评估并给出清单；没有执行任何改名，请确认后再开始。" } },
+	];
+	const latest = () => appendedData.filter((entry) => entry.customType === "session-recap-title:result").at(-1)?.data;
+	const answer = (value: unknown) => ({ content: [{ type: "text", text: JSON.stringify(value) }], stopReason: "end" });
+	recapSimpleImpl = async () => lastRecapPrompt.includes("<invalid-output>")
+		? answer({ title, tasks: [{ title: assessment, status: "completed", evidence: "a-inquiry" }] })
+		: answer({ title: delivery, titleChange: "scope", titleEvidence: "a-inquiry", tasks: [{ title: delivery, status: "active", evidence: "u-inquiry" }] });
+	const { commands, handlers, ctx } = boot();
+	try {
+		await handlers["session_start"]({}, ctx);
+		await commands["recap"]("", ctx);
+		const feasibility = { name: currentSessionName, saved: latest() };
+		entries.push(
+			{ id: "u-start", type: "message", message: { role: "user", content: "同意，开始实际批量更新示例标题，但会话主任务仍是消息顺序修复。" } },
+			{ id: "a-start", type: "message", message: { role: "assistant", content: "实际改名已开始，第一批已处理；尚未完成全部标题。主要任务仍是修复消息恢复后的顺序。" } },
+		);
+		recapSimpleImpl = async () => answer({ title: delivery, titleChange: "scope", titleEvidence: "a-start", tasks: [{ title: delivery, status: "active", evidence: "a-start" }] });
+		await commands["recap"]("", ctx);
+		expect({ feasibility, execution: { name: currentSessionName, saved: latest() }, sessionNames }).toEqual({
+			feasibility: { name: title, saved: expect.objectContaining({ title, tasks: [main, expect.objectContaining({ title: assessment, status: "completed" })], coverageEndEntryId: "a-inquiry" }) },
+			execution: { name: title, saved: expect.objectContaining({ title, tasks: [main, expect.objectContaining({ title: assessment, status: "completed" }), expect.objectContaining({ title: delivery, status: "active" })], coverageEndEntryId: "a-start" }) },
+			sessionNames: [],
+		});
+	} finally {
+		await handlers["session_shutdown"]({}, ctx);
+	}
+});
+
+for (const protection of ["automatic", "manual session name during request", "manual Recap heading after reload"]) {
+	test(`Recap uses covered evidence to correct title and close the right tasks (${protection})`, async () => {
+		const oldTitle = "批量更新示例标题";
+		const title = "会话 Recap 任务与标题修复";
+		const manual = "用户固定的手动标题";
+		const tasks = [
+			{ id: "batch", title: oldTitle, status: "active" },
+			{ id: "html", title: "制作 Recap HTML 机制图", status: "active" },
+			{ id: "recap", title, status: "active" },
+		];
+		const heading = protection === "manual Recap heading after reload" ? manual : oldTitle;
+		const oldResult = { title: heading, tasks, recap: `○ ${heading}\n├─ 1.${oldTitle} ◐\n├─ 2.${tasks[1].title} ◐\n└─ 3.${title} ◐`, revision: 7, coverageEndEntryId: "a-covered" };
+		currentSessionName = heading;
+		sessionNames.length = 0;
+		entries = [
+			{ id: "u-main", type: "message", message: { role: "user", content: "请修复 Recap 会话标题与任务流转。" } },
+			{ id: "a-main", type: "message", message: { role: "assistant", content: "正在处理标题选题和任务状态。" } },
+			{ id: "u-plan", type: "message", message: { role: "user", content: "能否批量更新示例标题？只看可行性。" } },
+			{ id: "a-plan", type: "message", message: { role: "assistant", content: "已给出批量改名可行性评估，未开始改名。" } },
+			{ id: "u-html", type: "message", message: { role: "user", content: "顺便制作 Recap HTML 机制图。" } },
+			{ id: "a-html-tool", type: "message", message: { role: "assistant", content: [{ type: "text", text: "未公开中间状态" }, { type: "toolCall", name: "fixture" }] } },
+			{ id: "tool-html", type: "message", message: { role: "toolResult", content: "仅夹具工具输出" } },
+			{ id: "a-html", type: "message", message: { role: "assistant", content: "Recap HTML 机制图已交付并完成检查。" } },
+			...Array.from({ length: 18 }, (_, index) => [
+				{ id: `u-other-${index}`, type: "message", message: { role: "user", content: `阅读独立示例 ${index}。${"税目议程测试文字".repeat(100)}` } },
+				{ id: `a-other-${index}`, type: "message", message: { role: "assistant", content: `已核对这则示例 ${index}。${"测试无关文字数据".repeat(100)}` } },
+			]).flat(),
+			{ id: "u-covered", type: "message", message: { role: "user", content: "看一下排队日志。" } },
+			{ id: "a-covered", type: "message", message: { role: "assistant", content: "已核对排队日志。" } },
+			{ id: "r7", type: "custom", customType: "session-recap-title:result", data: oldResult },
+			...(heading === manual ? [{ id: "manual", type: "custom", customType: "session-recap-title:manual-title", data: { title: manual } }] : []),
+		];
+		const before = JSON.stringify(entries);
+		const savedLength = entries.length;
+		const { commands, handlers, ctx } = boot();
+		try {
+			await handlers["session_start"]({}, ctx);
+			expect(appendedData).toEqual([]);
+			expect(recapCalls).toBe(0);
+			entries.push(
+				{ id: "u-now", type: "message", message: { role: "user", content: "回到 Recap 的标题和任务流转修复，只先核对进度。" } },
+				{ id: "a-now", type: "message", message: { role: "assistant", content: "正在核对标题选题与任务流转；主修复仍在进行，本轮没重做机制图，也没执行批量改名。" } },
+			);
+			recapSimpleImpl = async () => {
+				if (protection === "manual session name during request") currentSessionName = manual;
+				const canSeePlan = lastRecapPrompt.includes("已给出批量改名可行性评估，未开始改名");
+				const canSeeDelivery = lastRecapPrompt.includes("Recap HTML 机制图已交付并完成检查");
+				return { content: [{ type: "text", text: JSON.stringify({ title, titleEvidence: "u-main", tasks: [
+					...(canSeePlan ? [{ id: "batch", title: "评估批量改名可行性", status: "completed", evidence: "a-plan" }] : []),
+					...(canSeeDelivery ? [{ id: "html", title: tasks[1].title, status: "completed", evidence: "a-html" }] : []),
+				] }) }], stopReason: "end" };
+			};
+			await commands["recap"]("", ctx);
+			const saved = appendedData.filter(({ customType }) => customType === "session-recap-title:result").at(-1)?.data;
+			const delta = lastRecapPrompt.split("<conversation-delta>\n")[1]?.split("\n</conversation-delta>")[0];
+			expect({ saved, name: currentSessionName, deltaContainsHistory: delta?.includes("机制图已交付"), historyUnmodified: JSON.stringify(entries.slice(0, savedLength)) === before }).toEqual({
+				saved: expect.objectContaining({ title: heading === manual ? manual : title, tasks: [
+					{ id: "batch", title: "评估批量改名可行性", status: "completed" },
+					{ ...tasks[1], status: "completed" }, tasks[2],
+				], coverageEndEntryId: "a-now", revision: 8, parentRevision: 7 }),
+				name: protection === "automatic" ? title : manual,
+				deltaContainsHistory: false,
+				historyUnmodified: true,
+			});
+			expect(lastRecapPrompt).toContain("Recap HTML 机制图已交付并完成检查");
+			expect(lastRecapPrompt).not.toContain("仅夹具工具输出");
+			expect(lastRecapPrompt).not.toContain("未公开中间状态");
+			expect(saved).not.toHaveProperty("titleEvidence");
+		} finally {
+			await handlers["session_shutdown"]({}, ctx);
+		}
+	});
+}
+
 test("repairs an invalid Recap response before consuming automatic retry", async () => {
 	sessionNames.length = 0;
 	titleCalls = 0;
