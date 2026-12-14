@@ -51,9 +51,11 @@ saved tasks.
 Model updates use stable IDs first, matching titles next and explicit weak
 position IDs last. A weak position alone cannot reliably distinguish a rename
 from a new task. Malformed results and unsupported evidence references get a
-bounded repair pass. Only validated results advance coverage, and evidence
-references are not stored in the display format. Legacy saved entries remain
-readable.
+bounded repair pass, while pending tasks are stored cleanly in `pendingTasks`
+and `taskOrder` and cross-turn disputed task IDs (`unresolvedTaskIds` and
+`disputedTaskIds`) render as uncertain until verified. Only validated results
+advance coverage, and evidence references are not stored in the display
+format. Legacy saved entries remain readable.
 
 ## Requirements
 

@@ -9,6 +9,7 @@ import fs from "node:fs";
 import { Buffer } from "node:buffer";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { withEvidenceQuotes } from "./evidence-quote-fixture.mjs";
 
 // captureAnchor needs a real session file for snapshotSessionFile (statSync).
 const TEST_ROOT = fs.mkdtempSync(join(tmpdir(), "recap-stale-ctx-"));
@@ -40,7 +41,7 @@ mock.module("@earendil-works/pi-ai/compat", () => ({
 		} else {
 			lastPrompt = prompt;
 		}
-		return completeSimpleImpl(prompt);
+		return completeSimpleImpl(prompt).then(response => prompt.includes("<conversation-delta>") ? withEvidenceQuotes(response, entries) : response);
 	},
 	getModel: () => undefined,
 	getApiProvider: () => undefined,
@@ -86,7 +87,7 @@ let entries: Array<{
 				{
 					type: "text",
 					text:
-						"OK, I will analyze the timer cleanup logic of this extension first, then find every place that still touches the captured context after an async boundary, and finally add a safe guard check at each spot while making sure the changes do not break any of the existing features.",
+						"Work has started: I am actively analyzing the timer cleanup logic of this extension and tracking captured contexts after async boundaries, while checking that existing features remain intact.",
 				},
 			],
 		},
@@ -192,7 +193,7 @@ test("正常 /recap 生成回顾与标题（功能未破坏）", async () => {
 	await pi.commands["recap"]("", makeCtx(stale));
 	expect(sessionName).toBe(GOOD_TITLE); // AI title applied
 	expect(lastRecapPrompt).toContain("用户能凭标题在会话列表定位这条会话");
-	expect(lastRecapPrompt).toContain("已有 title 仍能定位主目标时逐字保留");
+	expect(lastRecapPrompt).toContain("已有 title 仍能定位主目标时必须逐字保留");
 	expect(lastRecapPrompt).toContain("用户提问可能包含错别字，如发现请直接纠正");
 	expect(lastRecapOptions.cacheRetention).toBe("short");
 	expect(lastRecapOptions.sessionId).toMatch(/^recap-[0-9a-f]{58}$/);
@@ -262,7 +263,7 @@ test("next recap receives previous task flow and only new conversation delta", a
 			},
 		},
 		{ id: "u2", type: "message", timestamp: new Date().toISOString(), message: { role: "user", content: "新增任务证据" } },
-		{ id: "a2", type: "message", timestamp: new Date().toISOString(), message: { role: "assistant", content: "已处理新增任务证据，并准备继续验证当前实现，随后检查数据是否正确保存并确认后续任务流转没有遗漏。" } },
+		{ id: "a2", type: "message", timestamp: new Date().toISOString(), message: { role: "assistant", content: "新增任务已经开始，正在处理新增任务证据并验证当前实现，随后检查数据是否正确保存并确认后续任务流转没有遗漏。" } },
 	];
 	completeSimpleImpl = async () => ({
 		content: [{ type: "text", text: JSON.stringify({ title: "项目功能：初始任务", tasks: [
@@ -350,7 +351,7 @@ test("/recap-view preserves same-title task IDs when only the heading changes", 
 	expect(saved).toMatchObject({ title: "更新会话回顾", tasks });
 });
 
-type SavedTask = { id: string; title: string; status: "active" | "completed" | "paused" | "blocked" };
+type SavedTask = { id: string; title: string; status: "active" | "completed" | "paused" | "blocked" | "pending" };
 
 async function saveEditedTaskFlow(tasks: SavedTask[], editedTasks: SavedTask[]) {
 	entries = [
@@ -377,6 +378,77 @@ async function saveEditedTaskFlow(tasks: SavedTask[], editedTasks: SavedTask[]) 
 	await pi.handlers["session_shutdown"]({}, makeCtx(stale));
 	return saved?.tasks;
 }
+
+test("/recap-view retains pending task identity when editing it to active", async () => {
+	const ordinary = { id: "done", title: "独立复核", status: "completed" };
+	const pending = { id: "task-5310349597844962", title: "修复真实调用链", status: "pending" };
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "修复真实调用链。" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "独立复核完成，真实调用链尚未修好。" } },
+		{ id: "r1", type: "custom", customType: "session-recap-title:result", data: {
+			title: "真实调用链修复", recap: "○ 真实调用链修复\n└─ 1.独立复核 ✓", tasks: [ordinary], pendingTasks: [pending], taskOrder: [pending.id, ordinary.id], revision: 1, coverageEndEntryId: "a1",
+		} },
+	];
+	const stale = { get: () => false };
+	const { pi, ctx } = boot(stale);
+	let prefill = "";
+	editorImpl = async (_title, text) => { prefill = text; return text.replace("修复真实调用链 ⋯", "修复真实调用链 ◐"); };
+	await pi.commands["recap-view"]("", ctx);
+	const saved = pi.appended.filter(entry => entry.customType === "session-recap-title:result").at(-1)?.data as any;
+	expect(prefill).toContain(`修复真实调用链 ⋯ ${identityMarker(pending.id)}`);
+	expect(saved.tasks).toEqual([{ ...pending, status: "active" }, ordinary]);
+	expect(saved.pendingTasks).toBeUndefined();
+	expect(saved.coverageEndEntryId).toBe("a1");
+	await pi.handlers.session_shutdown({}, ctx);
+});
+
+test.each([false, true])("manual edit preserves only unchanged outstanding identities (changed=%s)", async (changed) => {
+	const task = { id: "stable-main", title: "修复真实调用链", status: "completed" };
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "修复真实调用链。" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "此前报告称修复完成。" } },
+		{ id: "r1", type: "custom", customType: "session-recap-title:result", data: {
+			title: "真实调用链修复", recap: "○ 真实调用链修复\n└─ 1.修复真实调用链 ✓", tasks: [task], revision: 1, coverageEndEntryId: "a1",
+		} },
+		{ id: "attempt", type: "custom", customType: "session-recap-title:attempt", data: { stateKey: "old", attempts: 2, disputedTaskIds: [task.id] } },
+	];
+	const stale = { get: () => false };
+	const { pi, ctx } = boot(stale);
+	let prefill = "";
+	editorImpl = async (_title, text) => { prefill = text; return changed ? text.replace("修复真实调用链 ✓", "修复真实调用链 ⋯") : text.replace("○ 真实调用链修复", "○ 调整后的调用链修复"); };
+	await pi.commands["recap-view"]("", ctx);
+	const saved = pi.appended.filter(entry => entry.customType === "session-recap-title:result").at(-1)?.data as any;
+	expect(prefill).toContain(`修复真实调用链 ✓ ⚠ 待核实 ${identityMarker(task.id)}`);
+	expect(saved.recap).not.toContain("⚠ 待核实");
+	if (changed) {
+		expect(saved.pendingTasks).toEqual([{ ...task, status: "pending" }]);
+		expect(saved.unresolvedTaskIds).toEqual([]);
+	} else expect(saved.unresolvedTaskIds).toEqual([task.id]);
+	expect(saved.coverageEndEntryId).toBe("a1");
+	await pi.handlers.session_shutdown({}, ctx);
+});
+
+test("viewing an unresolved recap without edits does not write or call the model", async () => {
+	const task = { id: "stable-main", title: "修复真实调用链", status: "completed" };
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "修复真实调用链。" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "此前报告称修复完成。" } },
+		{ id: "r1", type: "custom", customType: "session-recap-title:result", data: {
+			title: "真实调用链修复", recap: "○ 真实调用链修复\n└─ 1.修复真实调用链 ✓", tasks: [task], revision: 1, coverageEndEntryId: "a1",
+		} },
+		{ id: "attempt", type: "custom", customType: "session-recap-title:attempt", data: { stateKey: "old", attempts: 2, disputedTaskIds: [task.id] } },
+	];
+	const stale = { get: () => false };
+	const { pi, ctx } = boot(stale);
+	let prefill = "", calls = 0;
+	completeSimpleImpl = async () => { calls++; throw new Error("unexpected model call"); };
+	editorImpl = async (_title, text) => { prefill = text; return text; };
+	await pi.commands["recap-view"]("", ctx);
+	expect(prefill).toContain(`修复真实调用链 ✓ ⚠ 待核实 ${identityMarker(task.id)}`);
+	expect(pi.appended.filter(entry => entry.customType === "session-recap-title:result")).toHaveLength(0);
+	expect(calls).toBe(0);
+	await pi.handlers.session_shutdown({}, ctx);
+});
 
 test("/recap-view keeps literal status suffixes while another field changes", async () => {
 	const tasks: SavedTask[] = [
@@ -541,28 +613,32 @@ test("/recap-view preserves legacy IDs and literal suffixes after an empty cover
 test("manual /recap editing preserves literal suffixes and repeated task IDs", async () => {
 	entries = [
 		{ id: "e1", type: "message", message: { role: "user", content: "处理同名任务" } },
-		{ id: "e2", type: "message", message: { role: "assistant", content: "已经处理两个同名任务，核对了保存的状态和身份，并准备完成后续验证。" } },
+		{ id: "e2", type: "message", message: { role: "assistant", content: "第一个同名任务正在处理，第二个同名任务已经完成；已核对保存的状态和身份。" } },
 	];
 	const tasks: SavedTask[] = [
 		{ id: "stable-a", title: "同名任务（进行中）", status: "active" },
 		{ id: "stable-b", title: "同名任务（进行中）", status: "completed" },
 	];
 	completeSimpleImpl = async () => ({
-		content: [{ type: "text", text: JSON.stringify({ title: "会话任务回顾", tasks: tasks.map(task => ({ ...task, evidence: "e2" })) }) }], stopReason: "end",
+		content: [{ type: "text", text: JSON.stringify({ title: "会话任务回顾", tasks: tasks.map(({ title, status }) => ({ title, status, evidence: "e2" })) }) }], stopReason: "end",
 	});
 	const stale = { get: () => false };
 	const { pi } = boot(stale);
-	editorResult = taggedFlow("更新任务回顾", [
-		{ title: "新增任务", status: "paused" },
-		{ ...tasks[0], title: "同名任务（进行中）已修改" },
-		tasks[1],
-	]);
+	editorImpl = async () => {
+		const saved = (pi.appended.find((entry) => entry.customType === "session-recap-title:result")?.data as { tasks: SavedTask[] }).tasks;
+		expect(new Set(saved.map(task => task.id)).size).toBe(2);
+		return taggedFlow("更新任务回顾", [
+			{ title: "新增任务", status: "paused" },
+			{ ...saved[0], title: "同名任务（进行中）已修改" }, saved[1],
+		]);
+	};
 	await pi.commands["recap"]("", makeCtx(stale));
 	const results = pi.appended.filter((entry) => entry.customType === "session-recap-title:result");
 	expect(results).toHaveLength(2);
+	const saved = (results[0].data as { tasks: SavedTask[] }).tasks;
 	expect((results[1].data as { tasks?: SavedTask[] }).tasks).toEqual([
 		{ id: expect.stringMatching(/^task-h[0-9a-f]{16}$/), title: "新增任务", status: "paused" },
-		{ ...tasks[0], title: "同名任务（进行中）已修改" }, tasks[1],
+		{ ...saved[0], title: "同名任务（进行中）已修改" }, saved[1],
 	]);
 	await pi.handlers["session_shutdown"]({}, makeCtx(stale));
 });
@@ -844,7 +920,7 @@ test("多个有效问题仍能生成自动 recap", async () => {
 			id: "a3",
 			type: "message",
 			timestamp: new Date().toISOString(),
-			message: { role: "assistant", content: "第三个任务已经完成验证，结果清晰且可以进入最终回顾和汇总阶段。" },
+			message: { role: "assistant", content: "第三个任务已经完成验证，当前正在整理最终回顾和汇总结果，尚未完成后续核对。" },
 		},
 	];
 	completeSimpleImpl = async () => ({
@@ -925,7 +1001,7 @@ test("一个有效问题立即创建自动 recap anchor", async () => {
 			id: "a1",
 			type: "message",
 			timestamp: new Date().toISOString(),
-			message: { role: "assistant", content: "当前任务已经完成初步检查，并整理了后续需要继续验证的具体内容。" },
+			message: { role: "assistant", content: "当前任务已经完成初步检查，正在继续验证具体内容，后续还需要核对最终结果。" },
 		},
 	];
 	completeSimpleImpl = async () => ({
@@ -974,7 +1050,7 @@ test("有效问题触发时不因首个标题请求占用锁而丢失", async ()
 		{ id: "u2", type: "message", message: { role: "user", content: "第二个有效问题" } },
 		{ id: "a2", type: "message", message: { role: "assistant", content: "第二个问题已经完成分析，并确认了相关影响范围和处理边界。" } },
 		{ id: "u3", type: "message", message: { role: "user", content: "第三个有效问题" } },
-		{ id: "a3", type: "message", message: { role: "assistant", content: "第三个问题已经完成验证，结果清晰且可以进入最终回顾和汇总阶段。" } },
+		{ id: "a3", type: "message", message: { role: "assistant", content: "第三个问题已经完成验证，当前正在整理最终回顾和汇总结果，后续还需要核对。" } },
 	];
 	await pi.handlers["agent_settled"]({ type: "agent_settled" }, makeCtx(stale));
 	expect(pi.appended.some((e) => e.customType === "session-recap-title:anchor")).toBe(true);

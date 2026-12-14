@@ -38,6 +38,32 @@ test("Recap delta keeps each user prompt and final visible answer only", () => {
 	expect(delta).not.toContain("隐藏工具结果");
 });
 
+test("keeps the middle of long user requests and final answers within the conversation budget", () => {
+	const user = "前".repeat(2450) + "用户在中间要求独立评估和实际交付" + "后".repeat(2450);
+	const answer = "开".repeat(1400) + "中间交付的评估已完成而实现仍受阻" + "尾".repeat(1400);
+	const window = buildConversationDeltaWindow([
+		message("u1", "user", user), message("a1", "assistant", answer),
+	]);
+	expect(window.transcript).toContain("用户在中间要求独立评估和实际交付");
+	expect(window.transcript).toContain("中间交付的评估已完成而实现仍受阻");
+	expect(window.coverageEndEntryId).toBe("a1");
+	expect(window.hasMore).toBe(false);
+	expect(Array.from(window.transcript).length).toBeLessThanOrEqual(12000);
+});
+
+test("a single escaped turn respects the serialized conversation budget", () => {
+	const user = "\\\\".repeat(4900);
+	const answer = "\\\\".repeat(4900);
+	const window = buildConversationDeltaWindow([
+		message("u1", "user", user), message("a1", "assistant", answer),
+	]);
+	const turn = window.turns[0];
+	const rendered = `User [u1]: ${JSON.stringify(turn.user?.text)}\nAssistant [a1]: ${JSON.stringify(turn.answer?.text)}`;
+	expect(Array.from(rendered).length).toBeLessThanOrEqual(12000);
+	expect(window.coverageEndEntryId).toBe("a1");
+	expect(window.hasMore).toBe(false);
+});
+
 test("long Recap deltas advance through complete contiguous windows", () => {
 	const entries = Array.from({ length: 13 }, (_, index) => [
 		message(`u${index + 1}`, "user", `turn-${index + 1} user ` + "x".repeat(1150)),
