@@ -111,6 +111,7 @@ let entries: Array<{
 	type: string;
 	customType?: string;
 	data?: unknown;
+	summary?: string;
 	message?: { role: string; content: unknown; stopReason?: string };
 }> = [];
 
@@ -938,6 +939,57 @@ test("Recap can rename an automatic title when the user changes the main goal", 
 	expect(lastRecapPrompt).toContain("首个任务");
 	expect(sessionNames).toEqual([newTitle]);
 	await handlers["session_shutdown"]({}, ctx);
+});
+
+test.each([
+	{ label: "same delta", covered: false, switches: false, manual: false, cite: "u-fix", allow: true },
+	{ label: "across coverage", covered: true, switches: false, manual: false, cite: "u-fix", allow: true },
+	{ label: "manual session name", covered: false, switches: false, manual: true, cite: "u-fix", allow: true },
+	{ label: "after an unrelated request", covered: true, switches: true, manual: false, cite: "u-fix", allow: false },
+	{ label: "a bare continuation is not the request", covered: false, switches: false, manual: false, cite: "u-resume", allow: false },
+])("Recap validates the effective request behind a continued answer: $label", async ({ covered, switches, manual, cite, allow }) => {
+	const oldTitle = "排查示例消息副本挂住原因";
+	const title = "示例消息残留修复与验收";
+	const request = "现在开始修复示例消息残留和恢复流程，并验收修复结果。";
+	const diagnosis = { id: "diagnose", title: oldTitle, status: "completed" };
+	const task = { id: "fix-delivery", title, status: "completed" };
+	currentSessionName = manual ? "用户亲自设定的标题" : oldTitle;
+	sessionNames.length = 0;
+	entries = [
+		{ id: "u-diagnose", type: "message", message: { role: "user", content: "只读排查示例消息副本为何挂住。" } },
+		{ id: "a-diagnose", type: "message", message: { role: "assistant", content: "已完成根因排查，尚未修改源码。" } },
+		{ id: "u-fix", type: "message", message: { role: "user", content: request } },
+		{ id: "a-aborted", type: "message", message: { role: "assistant", content: "执行中断，未有验收结果。", stopReason: "aborted" } },
+		{ id: "r1", type: "custom", customType: "session-recap-title:result", data: {
+			title: oldTitle, recap: `○ ${oldTitle}\n└─ 1.${oldTitle} ✓`, tasks: [diagnosis], revision: 1,
+			coverageEndEntryId: covered ? "a-aborted" : "a-diagnose",
+		} },
+		...(switches ? [{ id: "u-new", type: "message", message: { role: "user", content: "改做无关的示例导出格式检查。" } }] : []),
+		{ id: "u-try", type: "message", message: { role: "user", content: "继续" } },
+		{ id: "process", type: "message", message: { role: "assistant", content: [{ type: "toolCall", name: "fixture" }] } },
+		{ id: "summary", type: "compaction", summary: "本轮工作尚未对用户交付最终结果。" },
+		{ id: "u-resume", type: "message", message: { role: "user", content: "继续" } },
+		{ id: "a-final", type: "message", message: { role: "assistant", content: switches
+			? "已完成与消息无关的导出格式检查，明确给出了不同文件格式的验证结果。"
+			: "示例消息残留修复已经交付，重试、去重与恢复的验证全部通过，未修改任何现有历史数据。" } },
+	];
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({
+		title, titleEvidence: cite, tasks: switches ? [] : [{ ...task, evidence: "a-final" }],
+	}) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.commands.recap("", f.ctx);
+		const persisted = appendedData.filter(item => item.customType === "session-recap-title:result").at(-1)?.data;
+		expect(persisted).toMatchObject({
+			title: allow ? title : oldTitle, coverageEndEntryId: "a-final", tasks: switches ? [diagnosis] : [diagnosis, task],
+		});
+		expect(currentSessionName).toBe(manual ? "用户亲自设定的标题" : allow ? title : oldTitle);
+		if (allow) expect(lastRecapPrompt).toContain(request);
+		expect(lastRecapPrompt).not.toContain("执行中断，未有验收结果");
+	} finally {
+		await f.handlers.session_shutdown({}, f.ctx);
+	}
 });
 
 test("Recap separates feasibility from execution without handing the main title to the side question", async () => {
