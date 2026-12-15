@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.12
+
+- Accept a direct character-count result as completion for its named item while retaining separately requested pending items; reject counts for another subject, hypothetical results, and negated results.
+- Require the same production-release scope evidence when renaming an existing pending delivery as when adding a new pending release.
+- Validate delivered implementation details and comparison reports against their continuous answer context, including intervening corrections.
+- Preserve independent fix and acceptance identities, and narrow partially completed maintenance before closing it.
+
 ## 1.0.11
 
 - Link a final answer that follows “continue” to its effective user request so that a supported title correction is accepted, including across a Recap coverage boundary.

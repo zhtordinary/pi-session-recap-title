@@ -1246,6 +1246,16 @@ function hasNegatedCompletion(quote: string): boolean {
 	return hasNegatedDelivery(quote) || hasNegatedExecution(quote);
 }
 
+// shortcut: direct count results require an explicit Latin subject; extend only with verified subject matching.
+function hasDirectCountResult(part: string, title: string): boolean {
+	const countTask = /(?:统计|计算|数出|计数).{0,40}(?:字符数|字数|长度)|(?:字符数|字数|长度).{0,40}(?:统计|计算|计数)|\b(?:count|calculate)\b.{0,40}\b(?:characters?|length)\b/iu.test(title);
+	const subjects = (title.match(/[A-Za-z][A-Za-z0-9]{1,63}/g) ?? []).filter(word => !/^(?:count|calculate|characters?|length|the|of)$/iu.test(word));
+	const text = part.replace(/[`*_]/gu, "");
+	return countTask && subjects.some(word => new RegExp(`(?:^|[^A-Za-z0-9])${word}(?=$|[^A-Za-z0-9])`, "iu").test(text))
+		&& !/(?:假如|假设|如果|例如|比如|可能|预计|预期|尚未|未|没|不(?:是|为|等于))|\b(?:if|suppose|example|maybe|not|unconfirmed)\b/iu.test(text)
+		&& /(?:字符数|字数|长度)\s*(?:是|为|等于|[:：=])\s*\d+|\b(?:is|has|contains)\s+\d+\s+characters?\b/iu.test(text);
+}
+
 // shortcut: completion wording is recognized in Chinese and English; upgrade with verified multilingual evidence.
 function hasExplicitCompletion(quote: string, title: string): boolean {
 	const future = /(?:计划|打算|准备|建议|预计|预期|(?<!已)将|尚待|有待|希望|可能|可以|能够|需要|拟)(?:(?!已)[^，,。；;！\n]){0,20}(?:完成|交付|通过|修复|实施|实现|部署|上线|发布|生成|核实|确认|验收|验证)|\b(?:will|would|may|might|plan to|intend to|expected to)\b[^,;.!?\n]{0,50}\b(?:complete|deliver|finish|implement|fix|deploy|release|verify|pass)\b/iu;
@@ -1257,10 +1267,10 @@ function hasExplicitCompletion(quote: string, title: string): boolean {
 		if (parts.some(part => hasNegatedDelivery(part) && (part.toLocaleLowerCase().includes(marker)
 			|| /该项|本项|原任务|它|(?:该|本次|此前|之前).{0,4}(?:评估|评审|审计|调查|复核|复盘|审视|报告|建议|分析|实测|核对)/u.test(part)))) return false;
 		if (parts.some(part => hasNegatedExecution(part) && !/(?:开始|实施|实现|修改|改动|改(?!变|善|进|革|造)|修好|修复|执行|落实|部署|上线|发布)/u.test(part))) return false;
-		const assessment = /评估|评审|审计|调查|复核|复盘|审视|分析|盘点|报告|建议|利弊|结论|实测|核对|\b(?:assessment|review|audit|investigation|analysis|report|recommendations?)\b/iu;
+		const assessment = /评估|评审|审计|调查|复核|复盘|审视|分析|盘点|报告|建议|利弊|结论|实测|核对|比对|对比|测量|\b(?:assessment|review|audit|investigation|analysis|report|recommendations?)\b/iu;
 		return parts.some(part => (part.toLocaleLowerCase().includes(marker) || assessment.test(part)) && !hasNegatedCompletion(part) && !future.test(part) && done.test(part));
 	}
-	return parts.some(part => !future.test(part) && done.test(part));
+	return parts.some(part => !future.test(part) && (done.test(part) || hasDirectCountResult(part, title)));
 }
 
 function hasExplicitActivity(quote: string): boolean {
@@ -1298,6 +1308,7 @@ const COMPLETED_SCOPE = /(?:已(?:经)?|成功|安全)[^，,。；;！\n]{0,12}(
 const SENTENCE_VERDICT_SCOPE = /^(?:全量|全部|均|均已|已(?:经)?|顺利|成功)?(?:通过|完成|交付|解决|修复|合入|上线)(?:了)?$|\b(?:all\s+)?(?:completed|delivered|finished|resolved|passed|verified)\b/iu;
 const UNFINISHED_SCOPE = /(?:尚未|没有|并未|未能|不曾|未|没)[^，,。；;！\n]{0,12}(?:完成|通过|交付|解决|修复|合入|处理|部署|上线)|\b(?:not|never|hasn't|haven't)\b[^,;.!?\n]{0,30}\b(?:completed|delivered|finished|resolved)\b/iu;
 function scopeCompletion(task: RecapTask, text: string): boolean {
+	if (!taskRemainsOpenInText(task, text) && text.split(/[，,。；;！\n]/u).some(part => hasDirectCountResult(part, task.title))) return true;
 	const terms = recapTerms(task.title).filter(token => !GENERIC_SCOPE_TERMS.has(token));
 	const phases = [
 		{ title: /修复|修好|\bfix(?:ing)?\b/iu, evidence: /修复|修好|解决|\b(?:fixed|resolved)\b/iu },
@@ -1369,12 +1380,26 @@ function partialBlockedScope(task: RecapTask, answer: { source: "delta" | "cover
 	return hasExplicitBlock(quoteValue) && quoteValue.split(/[，,。；;！\n]/u).some(part => COMPLETED_SCOPE.test(part) && !hasNegatedCompletion(part));
 }
 
+// shortcut: broad maintenance scope is narrowed using same-subject blocked clauses; upgrade with structured task scope.
+function partialCompletedScope(prior: RecapTask | undefined, task: RecapTask, answer: { source: "delta" | "covered"; text: string } | undefined): boolean {
+	if (prior?.status !== "blocked" || task.status !== "completed" || prior.title !== task.title || answer?.source !== "delta" || !/维护|保全|治理/u.test(prior.title)) return false;
+	const terms = [...new Set(recapTerms(prior.title).filter(term => !["工作", "任务"].includes(term)))];
+	return terms.length > 0 && answer.text.split(/[，,。；;！\n]/u).some(part => hasExplicitBlock(part)
+		&& terms.filter(term => part.toLocaleLowerCase().includes(term)).length >= Math.min(terms.length > 3 ? 2 : 1, terms.length));
+}
+
 function isOperationalStateDrift(quoteValue: unknown): boolean {
 	if (typeof quoteValue !== "string") return false;
 	return /(?:已前进|已切换|已合入|已变更|已更新|已发布)[^。！？\n]{0,24}(?:暂未|尚未|未)[^。！？\n]{0,16}(?:对齐|同步|生效|切换|重启|重载)|(?:暂未|尚未|未)[^。！？\n]{0,12}与(?:运行|线上|源码|主线)[^。！？\n]{0,12}(?:对齐|同步|一致)/u.test(quoteValue.trim());
 }
 
 const DEICTIC_EXECUTION_REQUEST = /^(?:[那这你我他它把将请帮您就也再都去来可要得给对按照着于只仍还先多快好吧啊呢呀吗啦了的得地和与及、，。！？；：\s]|推进|解决|处理|完成|实施|执行|落实|修好|修复|修改|做好|做完|开展|展开|搞定|弄好|进行|继续|开始|搞|弄|做|修|改|上面|上述|以上|前面|刚才|目前|现在|当前|剩余|剩下|那些|这些|这个|那个|对应|相关|有关|全部|所有|事项|问题|任务|工作|\b(?:please|go ahead|continue|proceed|fix|resolve|handle|complete|implement|do|it|them|this|that|these|those|all|above|remaining)\b)+$/iu;
+
+// shortcut: formal production scope is recognized by explicit release wording; upgrade with verified delivery-scope metadata.
+function isProductionRelease(title: string): boolean {
+	return /正式(?:生产)?(?:版本|环境|发布|上线|部署|切换)|生产(?:版本|环境|发布|上线|部署|切换)|\bproduction\b/iu.test(title)
+		&& /发布|上线|部署|切换|\b(?:release|publish|deploy|switch)\b/iu.test(title);
+}
 
 // shortcut: request intent is recognized in Chinese and English; use verified multilingual intent metadata when available.
 function hasPendingRequest(title: string, request: string | undefined, quoteValue: unknown, previousTasks: RecapTask[] = [], evidenceQuote?: unknown, priorContextTexts: string[] = []): boolean {
@@ -1383,12 +1408,9 @@ function hasPendingRequest(title: string, request: string | undefined, quoteValu
 	if (Array.from(quote.replace(/\s/gu, "")).length < 4 || Array.from(quote).length > 500 || !request.includes(quote)) return false;
 	const start = request.indexOf(quote);
 	const clause = (request.slice(0, start).split(/[。！？?!\n]/u).at(-1) ?? "") + quote + (request.slice(start + quote.length).split(/[。！？?!\n]/u)[0] ?? "");
-	// shortcut: formal production switches need an explicit release request; upgrade with verified delivery-scope metadata.
-	const productionScope = /正式(?:生产)?(?:版本|环境|发布|上线|部署|切换)|生产(?:版本|环境|发布|上线|部署|切换)|\bproduction\b/iu;
-	const releaseAction = /发布|上线|部署|切换|\b(?:release|publish|deploy|switch)\b/iu;
-	const production = productionScope.test(title) && releaseAction.test(title);
+	const production = isProductionRelease(title);
 	const productionRequested = /(?:正式|生产)[^，,。；;！？\n]{0,20}(?:发布|上线|部署|切换)|(?:发布|上线|部署|切换)[^，,。；;！？\n]{0,20}(?:正式|生产)|\b(?:production\b[^,;.!?\n]{0,40}\b(?:release|publish|deploy|switch)|(?:release|publish|deploy|switch)\b[^,;.!?\n]{0,40}\bproduction)\b/iu.test(clause);
-	const existingReleases = previousTasks.filter(task => task.status !== "completed" && productionScope.test(task.title) && releaseAction.test(task.title));
+	const existingReleases = previousTasks.filter(task => task.status !== "completed" && isProductionRelease(task.title));
 	const subject = title.replace(/正式|生产|版本|环境|发布|上线|部署|切换|交付|修复|候选|验收|任务|工作|以及|与|和|\b(?:production|release|publish|deploy|switch|delivery)\b/giu, "").trim();
 	const subjectTerms = recapTerms(subject);
 	const existingProduction = subjectTerms.length ? existingReleases.some(task => subjectTerms.some(term => task.title.toLocaleLowerCase().includes(term))) : existingReleases.length === 1;
@@ -1434,10 +1456,24 @@ function aggregateEvidenceClause(text: string, quote: string, title = ""): strin
 	}
 	if (assessmentCompletionKind(title)) {
 		const header = text.trimStart().match(/^([^，,。；;！？\n]{1,20}(?:已交付|已完成)[：:])/u)?.[1];
-		if (header) {
-			const combined = `${header}${quote}`.trim();
+		const headerStart = header ? text.indexOf(header) : -1;
+		if (header && headerStart >= 0 && start >= headerStart + header.length) {
+			const combined = text.slice(headerStart, start + quote.length).trim();
 			if (Array.from(combined).length <= 500) return combined;
 		}
+	}
+	// shortcut: link affirmative implementation details to a same-subject delivery header; upgrade with verified structured scope.
+	const header = text.match(/^\s*[^。！？\n]{1,80}(?:已|已经)[^。！？\n]{0,20}(?:合入|交付|完成)[^。！？\n]{0,20}[。！？]/u)?.[0];
+	const chars = Array.from(title);
+	const sameSubject = header && chars.some((_, i) => {
+		const term = chars.slice(i, i + 3).join("");
+		return /^\p{Script=Han}{3}$/u.test(term) && header.includes(term);
+	});
+	if (header && sameSubject && start >= header.length && /共用|复用|消除|保留/u.test(quote)
+		&& !/(?:计划|提议|建议|预计|将|尚待|有待|可能|如果|假如)/u.test(quote)
+		&& !hasNegatedCompletion(quote) && !hasExplicitPending(quote) && !hasExplicitBlock(quote) && !hasExplicitActivity(quote)) {
+		const combined = text.slice(0, start + quote.length).trim();
+		if (Array.from(combined).length <= 500) return combined;
 	}
 	return quote;
 }
@@ -1482,6 +1518,10 @@ function differentDeliverable(prior: RecapTask | undefined, task: RecapTask, quo
 // shortcut: distinct-task identity uses shared terms and prior review evidence; upgrade with verified task-scope metadata.
 function differentTaskIdentity(prior: RecapTask | undefined, task: RecapTask, answer: { source: "delta" | "covered"; text: string } | undefined, quoteValue: unknown, previous: RecapTask[], request?: string): boolean {
 	if (!prior || answer?.source !== "delta" || typeof quoteValue !== "string" || !answer.text.includes(quoteValue)) return false;
+	const separateAcceptance = prior.title !== task.title && /修复|修好|实现|实施/u.test(prior.title) && !/验收|验证|回归/u.test(prior.title)
+		&& /验收|验证/u.test(task.title) && /验收|验证/u.test(quoteValue) && /验收|验证/u.test(request ?? "")
+		&& task.status === "blocked" && hasExplicitBlock(quoteValue);
+	if (separateAcceptance) return true;
 	const deploymentOnly = prior.title === task.title && prior.status === "completed" && task.status === "pending"
 		&& /源码|实现|实施|代码|测试/u.test(prior.title) && !/正式版|正式运行|上线|发布|部署/u.test(prior.title)
 		&& /正式[^，,。；;！\n]{0,12}(?:仍用|尚未|未|没有|还未)|不等于已正式上线/u.test(quoteValue)
@@ -1739,14 +1779,15 @@ function parseRecapResultDetailed(text: string, fallbackTitle?: string, fallback
 				if (action === "keep" && !required && !partialScope && !unverifiedOpenScope && !different) continue;
 				const answerId = typeof item.evidence === "string" ? item.evidence : undefined;
 				const priorContextTexts = [...evidence.requests.values(), ...[...evidence.answers.entries()].filter(([id]) => id !== answerId).map(([, entry]) => entry.text)];
-				const pendingOk = Boolean(prior) || hasPendingRequest(task.title, typeof item.requestEvidence === "string" ? evidence.requests.get(item.requestEvidence) : undefined, item.requestQuote, fallbackTasks, item.evidenceQuote, priorContextTexts)
-					|| (isOperationalStateDrift(item.evidenceQuote) && answer?.source === "delta" && [...evidence.requests.entries()].some(([id, req]) =>
+				const productionEscalation = Boolean(prior && isProductionRelease(task.title) && !isProductionRelease(prior.title));
+				const pendingOk = Boolean(prior && !productionEscalation) || hasPendingRequest(task.title, typeof item.requestEvidence === "string" ? evidence.requests.get(item.requestEvidence) : undefined, item.requestQuote, fallbackTasks, item.evidenceQuote, priorContextTexts)
+					|| (!productionEscalation && isOperationalStateDrift(item.evidenceQuote) && answer?.source === "delta" && [...evidence.requests.entries()].some(([id, req]) =>
 						evidence.goals.has(id) && hasPendingRequest(task.title, req, req, fallbackTasks, item.evidenceQuote, priorContextTexts)));
 				const unrequested = different && task.status === "pending" && prior?.title === task.title && request
 					&& !hasPendingRequest(task.title, request, request, fallbackTasks, item.evidenceQuote, priorContextTexts);
 				const prohibited = prior && prior.status !== "completed" && task.status === "completed" && request && answer?.source === "delta"
 					&& taskForbiddenInRequest(task, request) && !completesScope(task, answer.text);
-				const problem = prohibited ? "invalid-prohibited-scope" : different ? unrequested ? "invalid-pending-request" : "invalid-different-deliverable" : partialScope || unverifiedOpenScope ? "invalid-scope" : required && answer?.source !== "delta" ? "invalid-evidence"
+				const problem = prohibited ? "invalid-prohibited-scope" : different ? unrequested ? "invalid-pending-request" : "invalid-different-deliverable" : partialScope || unverifiedOpenScope || partialCompletedScope(prior, task, answer) ? "invalid-scope" : required && answer?.source !== "delta" ? "invalid-evidence"
 					: taskEvidenceProblem(task, prior, answer, action === "keep" ? "update" : action, item.evidenceQuote, required && action === "keep")
 						?? (task.status === "pending" && !pendingOk ? "invalid-pending-request" : undefined);
 				if (problem) {
@@ -1818,12 +1859,12 @@ function buildRecapRepairPrompt(originalPrompt: string, invalidText: string, rea
 		"invalid-status": "引文未明确支持所选状态或含相反表述；选择直接支持状态的短原文，否则不要变更。",
 		"invalid-identity": "任务身份无法确认；已完成任务的更名需引文同时包含原名和新名，新任务省略 id。",
 		"invalid-reopen-scope": "未实施事项不等于评估或报告未完成；只有直接引用该评估或报告本身被推翻的回答才能重开。",
-		"invalid-different-deliverable": "不同对象或不同阶段是独立交付；保留原任务，新工作另建任务并省略 id，不能借用或重复使用旧任务的 id。已完成的评估与后续实施也须分开。",
+		"invalid-different-deliverable": "不同对象或不同阶段是独立交付；保留原任务，新工作另建任务并省略 id，不能借用或重复使用旧任务的 id。已完成的评估与后续实施也须分开。旧任务状态以直接证据为准：若实现与回归已通过，用原 id 结清该阶段；独立验收受阻时另建 blocked。",
 		"invalid-new-pending": "新待办缺少直接证据；仅说未做不代表用户要求，应删除无依据的待办并保留其他有效变更。",
-		"invalid-pending-request": "新待办须引用用户明确要求执行/推进该事项或盘点剩余工作的原文；仅说未做不代表用户要求，讨论目标或可行性不是执行要求，纯边界未做不能推断待办。若用户只要求检查、评估、重述或列出缺口而非修改源码或补充实现，请删除未授权的修复或补齐待办并保留已完成或受阻事项。",
-		"invalid-block-status": "blocked 的引文须同时包含被阻碍事项和明确障碍或阻塞词；只说未做或未完成不够，请复制同一最终回答中直接支持受阻的完整连续原文。",
+		"invalid-pending-request": "新待办须引用用户明确要求执行/推进该事项或盘点剩余工作的原文；仅说未做不代表用户要求，讨论目标或可行性不是执行要求，纯边界未做不能推断待办。若用户只要求检查、评估、重述或列出缺口而非修改源码或补充实现，请删除未授权的修复或补齐待办并保留已完成或受阻事项。已有任务更名与范围须由用户请求和最终答复共同支持：候选验收、源码合入和预览均已交付时按既有 ID 结清对应任务；正式生产切换只在用户明确要求或已有独立正式生产目标时列为待办。",
+		"invalid-block-status": "blocked 的引文须同时包含被阻碍事项和明确障碍或阻塞词；只说未做或未完成不够，请复制同一最终回答中直接支持受阻的完整连续原文。单纯询问文件位置或访问情况且未要求登记、共享或修改时，保留既有报告作为状态说明，不新增共享或修复任务；无其他有效变更返回 tasks: []。",
 		"invalid-completion-status": "completed 必须引用实际完成或交付的明确原文；若该结论属于同一回答开头‘已交付/已完成’的成果且单个分句缺少交付词，请连同开头总起句连续引用；计划、进行中、未实施和纯建议不能结项。对既有交付的汇总不是新任务，不要把回答‘做了哪些修改’记为新的评审或交付。无法引用实际完成或交付证据的新任务必须删除；若没有其他有效变更，返回 tasks: []。",
-		"invalid-scope": "引文只覆盖旧任务的部分范围、混合了完成与受阻，或遗漏了已被本轮整体修复/回归/验收结论覆盖的已有 pending/active 子项；请逐项核对，已完成或已通过部分用各自原 id 更新并结项（status=completed，可引用直接证明该阶段通过的连续原文），仍受阻的独立部分另记 blocked。不得让宽泛任务保持 blocked 同时另建其已完成的部分；须将原 id 收窄为已完成部分，并为仍受阻的独立部分新建任务。",
+		"invalid-scope": "引文只覆盖旧任务的部分范围、混合了完成与受阻，或遗漏了已被本轮整体修复/回归/验收结论覆盖的已有 pending/active 子项；请逐项核对，已完成或已通过部分用各自原 id 更新并结项（status=completed，可引用直接证明该阶段通过的连续原文），仍受阻的独立部分另记 blocked。不得让宽泛任务保持 blocked 同时另建其已完成的部分；须将原 id 收窄为已完成部分，并为仍受阻的独立部分新建任务。源码合入和预览已交付时按既有 ID 结清对应交付；正式生产切换只在用户明确要求或已有独立正式生产目标时保留。",
 		"invalid-prohibited-scope": "用户明确暂缓或禁止该工作，且回答没有直接证明它已实际完成；保留旧任务状态，删除无依据的结项，并保留其他有效变更。若回答明确证明该工作实际发生，必须引用直接证据。",
 		"invalid-browser-scope": "浏览器或页面验收只覆盖证据中明确经过该验收的对象；打包、构建或静态检查不能写成浏览器验收。将不同验证范围分别记录并引用各自证据。",
 		"invalid-target-coverage": "用户要求重做的多个明确版本均已交付；在本次新增或更新的重做任务中覆盖每个版本，不要把旧报告视为重做成果。可分别记录各版本或用一条明确列出全部版本的任务，并引用本轮直接证据。",
