@@ -372,6 +372,7 @@ test("agent_settled generates the first title from the final visible answer", as
 	expect(lastPrompt).not.toContain("秘密路径");
 	expect(lastPrompt).not.toContain("工具结果不应进入标题素材");
 	expect(lastPrompt).toContain("用户能凭标题在会话列表定位这条会话");
+	expect(lastPrompt).toContain("标题中的对象、动作和业务术语均以会话内容为依据");
 	expect(lastOptions.reasoning).toBe("max");
 	expect(lastOptions.maxTokens).toBeUndefined();
 	expect(sessionNames).toEqual([GOOD_TITLE]);
@@ -1449,6 +1450,38 @@ test("a direct count in a continuation cannot leave the counted item pending", a
 	} finally { await f.handlers.session_shutdown({}, f.ctx); }
 });
 
+test.each([
+	{ label: "colon", answer: "两项字符数如下：\n\n1. `ABCDE`：**5 个字符**（A、B、C、D、E）\n2. `uvwxyz`：**6 个字符**（u、v、w、x、y、z）", quote: "`uvwxyz`：**6 个字符**" },
+	{ label: "total", answer: "第二项 `uvwxyz` 共 **6 个字符**，分别是 u、v、w、x、y、z，以上是剩余一项的完整统计结果。", quote: "第二项 `uvwxyz` 共 **6 个字符**" },
+	{ label: "has", answer: "第二项 `uvwxyz` 有 **6 个字符**，分别是 u、v、w、x、y、z，以上是剩余一项的完整统计结果。", quote: "第二项 `uvwxyz` 有 **6 个字符**" },
+])("a direct count using $label completes the original pending task", async ({ answer, quote }) => {
+	const title = "分两轮字符计数";
+	const first = { id: "stable-first", title: "统计 ABCDE 的字符数", status: "completed" };
+	const second = { id: "stable-second", title: "统计 uvwxyz 的字符数", status: "pending" };
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "分别统计 ABCDE 和 uvwxyz 的字符数，先完成第一项。" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "ABCDE 的字符数是 5，uvwxyz 留待下一轮。" } },
+		{ id: "r1", type: "custom", customType: "session-recap-title:result", data: {
+			title, tasks: [first], pendingTasks: [second], taskOrder: [first.id, second.id], recap: `○ ${title}`, revision: 1, coverageEndEntryId: "a1",
+		} },
+		{ id: "u2", type: "message", message: { role: "user", content: "继续完成剩余一项。" } },
+		{ id: "a2", type: "message", message: { role: "assistant", content: answer } },
+	];
+	const completed = { ...second, status: "completed", evidence: "a2", evidenceQuote: quote };
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: [completed] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.commands.recap("", f.ctx);
+		const saved = appendedData.findLast(row => row.customType === "session-recap-title:result")?.data as any;
+		expect(saved).toMatchObject({ coverageEndEntryId: "a2", tasks: [first, { ...second, status: "completed" }] });
+		expect(saved?.pendingTasks ?? []).toEqual([]);
+		expect(recapCalls).toBe(1);
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
 test("a direct character count closes only the counted item and keeps the other pending", async () => {
 	const title = "分两轮字符计数";
 	const request = "请把两项字符计数作为一个分两轮完成的任务：第一项统计 ABCDE 的字符数，第二项统计 uvwxyz 的字符数。现在只完成第一项，第二项明确留待我下一轮让你完成。只在对话中回答，不使用工具，不读写文件。";
@@ -1472,8 +1505,58 @@ test("a direct character count closes only the counted item and keeps the other 
 	} finally { await f.handlers.session_shutdown({}, f.ctx); }
 });
 
+test("a concise explicit count request preserves the deferred item", async () => {
+	const title = "分两轮字符计数";
+	const request = "请把两项字符计数作为一个分两轮完成的任务：第一项统计 ABCDE 的字符数，第二项统计 uvwxyz 的字符数。现在只完成第一项，第二项明确留待我下一轮让你完成。只在对话中回答，不使用工具，不读写文件。";
+	const answer = "第一项已完成：`ABCDE` 共 **5 个字符**。\n\n第二项 `uvwxyz` 留待你下一轮指示后再统计。";
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: request } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: answer } },
+	];
+	const done = { title: "统计 ABCDE 的字符数", status: "completed", evidence: "a1", evidenceQuote: "第一项已完成：`ABCDE` 共 **5 个字符**。" };
+	const pending = { title: "统计 uvwxyz 的字符数", status: "pending", evidence: "a1", evidenceQuote: "第二项 `uvwxyz` 留待你下一轮指示后再统计。", requestEvidence: "u1", requestQuote: "第二项统计 uvwxyz 的字符数。" };
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: lastRecapPrompt.includes("<invalid-output>") ? [done] : [done, pending] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.commands.recap("", f.ctx);
+		const saved = appendedData.findLast(row => row.customType === "session-recap-title:result")?.data as any;
+		expect(saved).toMatchObject({ coverageEndEntryId: "a1", pendingTasks: [{ title: pending.title, status: "pending" }] });
+		expect(recapCalls).toBe(1);
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test.each([
+	{ label: "explanation", request: "请解释如何统计 uvwxyz 的字符数。", quote: "统计 uvwxyz 的字符数" },
+	{ label: "prohibition", request: "请不要统计 uvwxyz 的字符数。", quote: "统计 uvwxyz 的字符数" },
+])("a count $label does not authorize a pending calculation", async ({ request, quote }) => {
+	const title = "统计 uvwxyz 的字符数";
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: request } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "这里仅说明请求的内容，`uvwxyz` 的实际字符数留待下一轮统计，本轮没有执行计算或其他操作。" } },
+	];
+	const pending = { title, status: "pending", evidence: "a1", evidenceQuote: "`uvwxyz` 的实际字符数留待下一轮统计", requestEvidence: "u1", requestQuote: quote };
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: lastRecapPrompt.includes("<invalid-output>") ? [] : [pending] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.commands.recap("", f.ctx);
+		expect(recapCalls).toBe(2);
+		const saved = appendedData.findLast(row => row.customType === "session-recap-title:result")?.data as any;
+		expect(saved?.tasks ?? []).toEqual([]);
+		expect(saved?.pendingTasks ?? []).toEqual([]);
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
 test.each([
 	{ label: "another item", title: "统计 uvwxyz 的字符数", answer: "第一项：`ABCDE` 的字符数是 **5**。第二项 `uvwxyz` 还未统计，留待下一轮处理。", quote: "第一项：`ABCDE` 的字符数是 **5**。" },
+	{ label: "a different item in the same clause", title: "统计 uvwxyz 的字符数", answer: "对象 `uvwxyz` 与 `ABCDE`：**5 个字符**，前者的统计留待下一轮。", quote: "对象 `uvwxyz` 与 `ABCDE`：**5 个字符**" },
+	{ label: "a hypothetical numbered result", title: "统计 uvwxyz 的字符数", answer: "假如 `uvwxyz`：**6 个字符**，这只是示例，实际结果尚未统计。", quote: "假如 `uvwxyz`：**6 个字符**" },
+	{ label: "a negated numbered result", title: "统计 uvwxyz 的字符数", answer: "`uvwxyz` 不是 **6 个字符**，实际数值尚未确定，目前只排除了这个猜测，还没有完成统计。", quote: "`uvwxyz` 不是 **6 个字符**" },
 	{ label: "hypothetical count", title: "统计 ABCDE 的字符数", answer: "假如 `ABCDE` 的字符数是 **5**，这只是示例，实际统计仍未进行，也没有给出最终结果。", quote: "假如 `ABCDE` 的字符数是 **5**" },
 	{ label: "negated count", title: "统计 ABCDE 的字符数", answer: "`ABCDE` 的字符数不是 **5**，实际数值尚未统计，此处只是排除一个猜测。", quote: "`ABCDE` 的字符数不是 **5**" },
 ])("a character count is not completion evidence for $label", async ({ title, answer, quote }) => {
@@ -1490,6 +1573,7 @@ test.each([
 	try {
 		await f.handlers.session_start({}, f.ctx);
 		await f.commands.recap("", f.ctx);
+		expect(recapCalls).toBeGreaterThan(0);
 		expect(appendedData.findLast(row => row.customType === "session-recap-title:result")).toBeUndefined();
 	} finally { await f.handlers.session_shutdown({}, f.ctx); }
 });
@@ -1504,18 +1588,20 @@ test("repair quotes the shared unfinished status of enumerated tasks verbatim", 
 		{ id: "u1", type: "message", message: { role: "user", content: request } },
 		{ id: "a1", type: "message", message: { role: "assistant", content: `草稿生命周期修复已开始；${quote}，候选也没验收。` } },
 	];
-	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: [{
-		title: "配额时保护旧副本", status: "pending", evidence: "a1", requestEvidence: "u1", requestQuote: request,
-		evidenceQuote: lastRecapPrompt.includes("并列事项共用句尾状态") ? quote
-			: lastRecapPrompt.includes("<invalid-output>") ? "配额时保护旧副本" : "配额时保护旧副本……还没完成",
-	}] }) }], stopReason: "end" });
+	const pending = (item: string, evidenceQuote: string) => ({ title: item, status: "pending", evidence: "a1", requestEvidence: "u1", requestQuote: request, evidenceQuote });
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks:
+		lastRecapPrompt.includes("<invalid-output>") ? [
+			{ title, status: "active", evidence: "a1", evidenceQuote: "草稿生命周期修复已开始" },
+			pending("并发写入", quote), pending("配额时保护旧副本", quote),
+		] : [pending("配额时保护旧副本", "配额时保护旧副本……还没完成")],
+	}) }], stopReason: "end" });
 	const f = boot();
 	try {
 		await f.handlers.session_start({}, f.ctx);
 		await f.commands.recap("", f.ctx);
 		expect(recapCalls).toBe(2);
 		expect(appendedData.findLast(row => row.customType === "session-recap-title:result")?.data)
-			.toMatchObject({ coverageEndEntryId: "a1", pendingTasks: [{ title: "配额时保护旧副本", status: "pending" }] });
+			.toMatchObject({ coverageEndEntryId: "a1", tasks: [{ title, status: "active" }], pendingTasks: [{ title: "并发写入", status: "pending" }, { title: "配额时保护旧副本", status: "pending" }] });
 	} finally { await f.handlers.session_shutdown({}, f.ctx); }
 });
 
@@ -1690,6 +1776,69 @@ test("partial completion can narrow a blocked maintenance task to the completed 
 	} finally { await f.handlers.session_shutdown({}, f.ctx); }
 });
 
+test.each([false, true, "unrelated"] as const)("narrowing a partially completed blocked task preserves completed work (separate=%s)", async (separate) => {
+	const title = "工作树交付";
+	const task = { id: "stable-maintenance", title: "仓库维护与告警清理", status: "blocked" };
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "完成仓库维护与告警清理。" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "仓库维护与告警清理被验证占用锁挡住。" } },
+		{ id: "r1", type: "custom", customType: "session-recap-title:result", data: {
+			title, tasks: [task], recap: `○ ${title}\n└─ 1.${task.title} ✗`, revision: 1, coverageEndEntryId: "a1",
+		} },
+		{ id: "u2", type: "message", message: { role: "user", content: "现在还不能推进吗？" } },
+		{ id: "a2", type: "message", message: { role: "assistant", content: "仓库告警由另一项受管维护安全处理，我复核了原对象仍可读；关闭自动维护的保护设置被锁和过期认证挡住，没有改。" } },
+	];
+	const blocked = { title: "关闭自动维护保护设置", status: "blocked", evidence: "a2", evidenceQuote: "关闭自动维护的保护设置被锁和过期认证挡住" };
+	const completed = { title: "仓库告警安全处理与对象可读性复核", status: "completed", evidence: "a2", evidenceQuote: "仓库告警由另一项受管维护安全处理，我复核了原对象仍可读" };
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks:
+		lastRecapPrompt.includes("<invalid-output>") ? [{ ...completed, id: task.id }, blocked]
+			: [{ ...blocked, id: task.id }, ...(separate ? [{ ...completed, ...(separate === "unrelated" ? { title: "数据库备份" } : {}) }] : [])],
+	}) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.commands.recap("", f.ctx);
+		expect(recapCalls).toBe(separate === true ? 1 : 2);
+		const saved = appendedData.findLast(row => row.customType === "session-recap-title:result")?.data as any;
+		const expected = separate === true ? [{ id: task.id, title: blocked.title, status: "blocked" }, { title: completed.title, status: "completed" }]
+			: [{ id: task.id, title: completed.title, status: "completed" }, { title: blocked.title, status: "blocked" }];
+		expect(saved).toMatchObject({ coverageEndEntryId: "a2", tasks: expected });
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test("a completed sibling permits a distinct blocked remainder to keep the original id", async () => {
+	const title = "工作树交付";
+	const task = { id: "stable-repository", title: "仓库保全", status: "blocked" };
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "完成仓库保全。" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "仓库保全被维护锁挡住，本轮没有完成。" } },
+		{ id: "r1", type: "custom", customType: "session-recap-title:result", data: {
+			title, tasks: [task], recap: `○ ${title}\n└─ 1.${task.title} ✗`, revision: 1, coverageEndEntryId: "a1",
+		} },
+		{ id: "u2", type: "message", message: { role: "user", content: "现在还不能推进吗？" } },
+		{ id: "a2", type: "message", message: { role: "assistant", content: "仓库告警由另一项受管维护安全处理，我复核了原对象仍可读；关闭自动维护的保护设置被锁和过期认证挡住，没有改。" } },
+	];
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: [
+		{ id: task.id, title: "保护设置", status: "blocked", evidence: "a2", evidenceQuote: "关闭自动维护的保护设置被锁和过期认证挡住，没有改" },
+		{ title: "仓库告警处理", status: "completed", evidence: "a2", evidenceQuote: "仓库告警由另一项受管维护安全处理，我复核了原对象仍可读" },
+	] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.commands.recap("", f.ctx);
+		expect(recapCalls).toBe(1);
+		const saved = appendedData.findLast(row => row.customType === "session-recap-title:result")?.data as any;
+		expect(saved).toMatchObject({ coverageEndEntryId: "a2", tasks: [
+			{ id: task.id, title: "保护设置", status: "blocked" },
+			{ title: "仓库告警处理", status: "completed" },
+		] });
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
 test("a broadly named blocked task is reviewed when part is completed", async () => {
 	const title = "数据库维护";
 	const task = { id: "stable-maintenance", title: "数据库维护", status: "blocked" };
@@ -1715,11 +1864,41 @@ test("a broadly named blocked task is reviewed when part is completed", async ()
 		await f.handlers.session_start({}, f.ctx);
 		await f.commands.recap("", f.ctx);
 		expect(recapCalls).toBe(2);
-		expect(recapPrompts[1]).toContain("不得让宽泛任务保持 blocked 同时另建其已完成的部分");
+		expect(recapPrompts[1]).toContain("已完成部分和仍受阻部分都须分别保留");
+		expect(recapPrompts[1]).toContain("原 id 若保留 blocked，标题必须收窄为具体受阻事项");
 		const saved = appendedData.findLast(row => row.customType === "session-recap-title:result")?.data as any;
 		expect(saved?.coverageEndEntryId).toBe("a2");
 		expect(saved.tasks.map((row: any) => [row.title, row.status])).toEqual([["数据库备份", "completed"], ["数据库审批", "blocked"]]);
 		expect(saved.tasks[0].id).toBe(task.id);
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test("an independent blocked reproduction cannot reuse a pending fix id", async () => {
+	const title = "连续新建回跳修复";
+	const fix = { id: "stable-fix", title: "连续新建会话回跳修复", status: "pending" };
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "修复连续新建会话回跳。" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "连续新建回跳没有真正修好，仍需后续修复。" } },
+		{ id: "r1", type: "custom", customType: "session-recap-title:result", data: {
+			title, tasks: [], pendingTasks: [fix], taskOrder: [fix.id], recap: `○ ${title}`, revision: 1, coverageEndEntryId: "a1",
+		} },
+		{ id: "u2", type: "message", message: { role: "user", content: "先做最小复现和集成回归，核实意图归属与连续新建，不要改源码。" } },
+		{ id: "a2", type: "message", message: { role: "assistant", content: "调用关系证据已经确认：新建恢复用工作区键，没接入意图校验。但本轮浏览器隔离数据没有进入真正恢复分支，不能视为完整动态复现。集成复现被缺少无侵入夹具阻塞；未改源码。" } },
+	];
+	const reproduction = { title: "连续新建回跳的最小复现与集成回归", status: "blocked", evidence: "a2", evidenceQuote: "集成复现被缺少无侵入夹具阻塞" };
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks:
+		lastRecapPrompt.includes("<invalid-output>") ? [reproduction] : [{ ...reproduction, id: fix.id }],
+	}) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.commands.recap("", f.ctx);
+		expect(recapCalls).toBe(2);
+		const saved = appendedData.findLast(row => row.customType === "session-recap-title:result")?.data as any;
+		expect(saved).toMatchObject({ coverageEndEntryId: "a2", tasks: [{ title: reproduction.title, status: "blocked" }], pendingTasks: [fix] });
+		expect(saved.tasks[0].id).not.toBe(fix.id);
 	} finally { await f.handlers.session_shutdown({}, f.ctx); }
 });
 
@@ -3187,6 +3366,7 @@ test("anaphoric approval allows scoped pending subtasks from prior delta while r
 			? [
 				{ title: "草稿生命周期修复", status: "active", evidence: "a2", evidenceQuote: "草稿生命周期修复已开始" },
 				{ title: "并发写入保护", status: "pending", evidence: "a2", evidenceQuote: "并发写入、待发送保存失败恢复还没完成", requestEvidence: "u2", requestQuote: "那请你推进解决好。" },
+				{ title: "待发送保存失败恢复", status: "pending", evidence: "a2", evidenceQuote: "并发写入、待发送保存失败恢复还没完成", requestEvidence: "u2", requestQuote: "那请你推进解决好。" },
 			]
 			: [
 				{ title: "上线正式版本", status: "pending", evidence: "a2", evidenceQuote: "没有上线正式版本", requestEvidence: "u2", requestQuote: "那请你推进解决好。" },
@@ -3199,10 +3379,143 @@ test("anaphoric approval allows scoped pending subtasks from prior delta while r
 		expect(recapCalls).toBe(2);
 		const saved = appendedData.findLast(row => row.customType === "session-recap-title:result")?.data as any;
 		expect(saved?.coverageEndEntryId).toBe("a2");
-		expect(saved?.pendingTasks?.map((t: any) => t.title)).toEqual(["并发写入保护"]);
+		expect(saved?.pendingTasks?.map((t: any) => t.title)).toEqual(["并发写入保护", "待发送保存失败恢复"]);
 	} finally { await f.handlers.session_shutdown({}, f.ctx); }
 });
 
+
+test.each([false, true, "wrong-scope"] as const)("explicit unfinished subtasks are not hidden or merged (merged=%s)", async (merged) => {
+	const title = "草稿生命周期修复";
+	const request = "那请你推进解决好。";
+	const unfinished = "并发写入、配额时保护旧副本、待发送保存失败恢复还没完成";
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "检查草稿生命周期并列出缺口。" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "并发写入、配额保护旧副本和待发送保存失败恢复均有缺口，本次只完成审计。" } },
+		{ id: "u2", type: "message", message: { role: "user", content: request } },
+		{ id: "a2", type: "message", message: { role: "assistant", content: `草稿生命周期修复已开始：补了同意图后续编辑保护和回归用例。${unfinished}，候选也没验收；目前仍在修改，没有合入或正式发布。` } },
+	];
+	const active = { title, status: "active", evidence: "a2", evidenceQuote: "草稿生命周期修复已开始" };
+	const items = ["并发写入", "配额时保护旧副本", "待发送保存失败恢复"];
+	const pending = items.map(item => ({ title: item, status: "pending", evidence: "a2", evidenceQuote: unfinished, requestEvidence: "u2", requestQuote: request }));
+	const combined = { ...pending[0], title: items.join("、") };
+	const initial = merged === "wrong-scope" ? pending.map((task, index) => index === 1 ? { ...task, title: "保护旧副本" } : task) : merged ? [combined] : [];
+	recapSimpleImpl = async () => {
+		const listed = lastRecapPrompt.split("本轮明确列出的待办子项：")[1]?.split("\n")[0] ?? "";
+		const tasks = lastRecapPrompt.includes("<invalid-output>")
+			? [...(lastRecapPrompt.includes("仍在进行的主任务") ? [active] : []), ...pending.filter(task => listed.includes(task.title))]
+			: [active, ...initial];
+		return { content: [{ type: "text", text: JSON.stringify({ title, tasks }) }], stopReason: "end" };
+	};
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.commands.recap("", f.ctx);
+		expect(recapCalls).toBe(2);
+		expect(lastRecapPrompt).toContain("并列子项共用句尾状态时");
+		const saved = appendedData.findLast(row => row.customType === "session-recap-title:result")?.data as any;
+		expect(saved?.tasks).toMatchObject([{ title, status: "active" }]);
+		expect(saved?.pendingTasks?.map((task: any) => task.title)).toEqual(items);
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test("a later discussion cannot authorize earlier deictic pending tasks", async () => {
+	const title = "草稿生命周期修复";
+	const request = "那请你推进解决好。";
+	const quote = "并发写入、配额保护还没完成";
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: request } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: `草稿生命周期修复已开始：${quote}。` } },
+		{ id: "u2", type: "message", message: { role: "user", content: "请解释草稿生命周期修复、并发写入和配额保护的状态。" } },
+		{ id: "a2", type: "message", message: { role: "assistant", content: "以上只是对草稿生命周期修复及相关工作状态的解释，本轮没有新的执行授权，也没有修改任何内容。" } },
+	];
+	const active = { title, status: "active", evidence: "a1", evidenceQuote: "草稿生命周期修复已开始" };
+	const pending = ["并发写入", "配额保护"].map(item => ({ title: item, status: "pending", evidence: "a1", evidenceQuote: quote, requestEvidence: "u1", requestQuote: request }));
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: lastRecapPrompt.includes("<invalid-output>") ? [active] : [active, ...pending] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.commands.recap("", f.ctx);
+		expect(recapCalls, JSON.stringify(notifications)).toBe(2);
+		const saved = appendedData.findLast(row => row.customType === "session-recap-title:result")?.data as any;
+		expect(saved).toMatchObject({ coverageEndEntryId: "a2", tasks: [{ title, status: "active" }] });
+		expect(saved.pendingTasks ?? []).toEqual([]);
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test("a new pending task cannot cite a request that occurs after its answer", async () => {
+	const title = "并发写入修复";
+	const laterRequest = "请修复并发写入。";
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "请解释目前情况。" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "并发写入还没修复，目前只是解释情况，没有执行任何修改。" } },
+		{ id: "u2", type: "message", message: { role: "user", content: laterRequest } },
+		{ id: "a2", type: "message", message: { role: "assistant", content: "并发写入还没修复；我正在核对资料，目前还没有对任何源码做出修改。" } },
+	];
+	const pending = { title, status: "pending", evidenceQuote: "并发写入还没修复", requestEvidence: "u2", requestQuote: laterRequest };
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: [{ ...pending, evidence: lastRecapPrompt.includes("<invalid-output>") ? "a2" : "a1" }] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.commands.recap("", f.ctx);
+		expect(recapCalls).toBe(2);
+		const saved = appendedData.findLast(row => row.customType === "session-recap-title:result")?.data as any;
+		expect(saved).toMatchObject({ coverageEndEntryId: "a2", pendingTasks: [{ title, status: "pending" }] });
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test("enumerating steps of an existing blocked task does not invent pending subtasks", async () => {
+	const title = "工作树移除后回主线优化";
+	const blocked = { id: "stable-optimization", title, status: "blocked" };
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: `请完成${title}。` } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "回主线优化被稳定窗口挡住，不能对齐主线或合入。" } },
+		{ id: "r1", type: "custom", customType: "session-recap-title:result", data: {
+			title, tasks: [blocked], pendingTasks: [], taskOrder: [blocked.id], recap: `⚠ ${title}`, revision: 1, coverageEndEntryId: "a1",
+		} },
+		{ id: "u2", type: "message", message: { role: "user", content: "你的任务完成了吗？继续推进完成啊。" } },
+		{ id: "a2", type: "message", message: { role: "assistant", content: "还没交付。独立测试已过，稳定窗口仍占用；已预检两处待合并的资产冲突。对齐主线、处理冲突和清理工作尚未完成，没有发布。" } },
+	];
+	const quote = "稳定窗口仍占用；已预检两处待合并的资产冲突。对齐主线、处理冲突和清理工作尚未完成，没有发布。";
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: [{ ...blocked, evidence: "a2", evidenceQuote: quote }] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.commands.recap("", f.ctx);
+		expect(recapCalls).toBe(1);
+		const saved = appendedData.findLast(row => row.customType === "session-recap-title:result")?.data as any;
+		expect(saved).toMatchObject({ coverageEndEntryId: "a2", tasks: [blocked] });
+		expect(saved.pendingTasks ?? []).toEqual([]);
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test("an inspection-only request does not turn enumerated gaps into implementation tasks", async () => {
+	const title = "草稿生命周期审计";
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "请检查并列出缺口，暂时不要修复。" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "草稿生命周期审计已交付。并发写入、配额时保护旧副本、待发送保存失败恢复还没完成；本轮没有修改任何生产源码。" } },
+	];
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: [
+		{ title, status: "completed", evidence: "a1", evidenceQuote: "草稿生命周期审计已交付" },
+	] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.commands.recap("", f.ctx);
+		expect(recapCalls).toBe(1);
+		const saved = appendedData.findLast(row => row.customType === "session-recap-title:result")?.data as any;
+		expect(saved?.pendingTasks ?? []).toEqual([]);
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
 
 test("repair removes a single unsupported new completion task via empty delta without dropping prior tasks", async () => {
 	const title = "v0.36.2 融合决策评估";
@@ -3404,6 +3717,50 @@ test("a reused fix ID on an independent blocked acceptance is repaired without d
 		const saved = appendedData.findLast(row => row.customType === "session-recap-title:result")?.data as any;
 		expect(saved).toMatchObject({ coverageEndEntryId: "a2", tasks: [{ ...old, status: "completed" }, { title: acceptance.title, status: "blocked" }] });
 		expect(saved.tasks[1].id).not.toBe(old.id);
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test("repair preserves all covered pending subtasks when a fix id was reused for acceptance", async () => {
+	const title = "草稿生命周期修复";
+	const main = { id: "stable-fix", title: "推进草稿生命周期修复", status: "active" };
+	const pending = [
+		{ id: "stable-conflict", title: "完成并发写入保护", status: "pending" },
+		{ id: "stable-quota", title: "完成配额时保护旧副本", status: "pending" },
+		{ id: "stable-failure", title: "完成待发送保存失败恢复", status: "pending" },
+	];
+	const answer = "草稿生命周期修复与离线回归已通过，本地烟测通过；候选的独立实时页面验收被排队中的发布窗口挡住。没有合入或发布，不能算用户要求的全部完成。";
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "推进草稿生命周期修复。" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "草稿生命周期修复已开始，并发写入、配额保护、待发送保存失败恢复还没完成。" } },
+		{ id: "r1", type: "custom", customType: "session-recap-title:result", data: {
+			title, tasks: [main], pendingTasks: pending, taskOrder: [main.id, ...pending.map(task => task.id)], recap: `○ ${title}`, revision: 1, coverageEndEntryId: "a1",
+		} },
+		{ id: "u2", type: "message", message: { role: "user", content: "继续修好并发写入、配额保护和发送失败恢复，跑回归并做独立浏览器验收，通过后再交付。" } },
+		{ id: "a2", type: "message", message: { role: "assistant", content: answer } },
+	];
+	const done = { ...main, status: "completed", evidence: "a2", evidenceQuote: "草稿生命周期修复与离线回归已通过" };
+	const subtasks = pending.map(task => ({ ...task, status: "completed", evidence: "a2", evidenceQuote: "草稿生命周期修复与离线回归已通过" }));
+	const blocked = { title: "草稿生命周期修复候选的独立浏览器验收", status: "blocked", evidence: "a2", evidenceQuote: "候选的独立实时页面验收被排队中的发布窗口挡住" };
+	recapSimpleImpl = async () => {
+		const repair = lastRecapPrompt.includes("<invalid-output>");
+		const reviewLine = lastRecapPrompt.split("本轮需逐项核对的既有任务：")[1]?.split("\n")[0] ?? "";
+		const completeRepair = repair && [main, ...pending].every(task => reviewLine.includes(task.id));
+		const tasks = completeRepair ? [done, ...subtasks, blocked] : repair ? [{ ...main, evidence: "a2", evidenceQuote: answer }, blocked]
+			: [{ ...blocked, id: main.id }, ...subtasks];
+		return { content: [{ type: "text", text: JSON.stringify({ title, tasks }) }], stopReason: "end" };
+	};
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.commands.recap("", f.ctx);
+		expect(recapCalls).toBe(2);
+		const saved = appendedData.findLast(row => row.customType === "session-recap-title:result")?.data as any;
+		expect(saved).toMatchObject({ coverageEndEntryId: "a2", tasks: [
+			{ ...main, status: "completed" }, ...pending.map(task => ({ ...task, status: "completed" })), { title: blocked.title, status: "blocked" },
+		] });
+		expect(saved?.pendingTasks ?? []).toEqual([]);
 	} finally { await f.handlers.session_shutdown({}, f.ctx); }
 });
 

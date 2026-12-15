@@ -2,10 +2,13 @@
 
 ## 1.0.12
 
-- Accept a direct character-count result as completion for its named item while retaining separately requested pending items; reject counts for another subject, hypothetical results, and negated results.
+- Accept a direct character-count result as completion for its named item, including `uvwxyz：6 个字符` and `uvwxyz 共 6 个字符`, while retaining separately requested pending items even when the request quote names only the counting action; reject unrequested, hypothetical, negated, or different-subject counts.
+- Guide automatic titles to use only subjects, actions, and business terms grounded in the session.
 - Require the same production-release scope evidence when renaming an existing pending delivery as when adding a new pending release.
 - Validate delivered implementation details and comparison reports against their continuous answer context, including intervening corrections.
-- Preserve independent fix and acceptance identities, and narrow partially completed maintenance before closing it.
+- Preserve independently requested unfinished subtasks and their active parent, and include affected existing tasks when repairing a partial result.
+- Require pending-task requests and their context to precede the cited answer; later discussion cannot retroactively authorize earlier work.
+- Preserve distinct fix, reproduction, and acceptance identities, and retain completed work when separating a still-blocked subtask.
 
 ## 1.0.11
 
