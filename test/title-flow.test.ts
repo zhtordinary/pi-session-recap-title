@@ -1348,7 +1348,7 @@ test.each([
 	} finally { await f.handlers.session_shutdown({}, f.ctx); }
 });
 
-test("remaining-work inventory cannot silently omit an explicitly unfinished item", async () => {
+test.each(["扩展在当前进程尚未重新加载", "扩展在当前进程尚未重新加载；这次没有重启服务。"])("remaining-work inventory cannot silently omit an explicitly unfinished item: %s", async (quote) => {
 	const title = "检查扩展状态";
 	const request = "请检查状态，并说清楚剩余工作。";
 	const answer = "状态检查已完成。回顾保存成功，但是扩展在当前进程尚未重新加载；这次没有重启服务。用户没有要求正式发布，不能把发布写为待办。";
@@ -1362,7 +1362,7 @@ test("remaining-work inventory cannot silently omit an explicitly unfinished ite
 		{ id: "a1", type: "message", message: { role: "assistant", content: answer } },
 	];
 	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: lastRecapPrompt.includes("<invalid-output>") ? [{
-		title: "重新加载扩展", status: "pending", evidence: "a1", evidenceQuote: "扩展在当前进程尚未重新加载", requestEvidence: "u1", requestQuote: request,
+		title: "重新加载扩展", status: "pending", evidence: "a1", evidenceQuote: quote, requestEvidence: "u1", requestQuote: request,
 	}] : [] }) }], stopReason: "end" });
 	const f = boot();
 	try {
@@ -2611,6 +2611,8 @@ test.each([
 	{ label: "任务省略数量仍是同一报告核查", title: "核查报告内容和版本", answer: "我已核查两份报告的内容和版本，检查结果一致。此项检查没有修改报告正文。", quote: "我已核查两份报告的内容和版本，检查结果一致。", valid: true },
 	{ label: "检查了明确是完成的检查", title: "检查两份报告的内容和版本", answer: "我检查了两份报告的内容和版本，检查结果一致。此项检查没有修改报告正文。", quote: "我检查了两份报告的内容和版本，检查结果一致。", valid: true },
 	{ label: "泛指核查与同一回答的失败结论共同证明完成", title: "核查自动修复失败原因与结果", answer: "自动修复未通过校验，插件没有保存新回顾。本次只做了核查，没有重新发送模型请求，也没有修改会话。", quote: "本次只做了核查，没有重新发送模型请求，也没有修改会话。", valid: true },
+	{ label: "真实页面回答的操作范围支持核查结项", title: "核查虚构回顾失败与自动修复原因", answer: "**结论：第一次失败的直接原因是引用格式不匹配；自动修复随后因完成状态校验未通过而失败。**\n\n具体来说：\n\n1. **第一次回顾失败**：提交内容中的引用格式与预期格式不一致，因此未通过引用格式校验。\n2. **自动修复失败**：虽然触发了自动修复流程，但最终的完成状态校验没有通过，所以不能判定修复成功。\n3. **本次操作范围**：仅对虚构情境进行了核查和原因判断，没有重发请求，也没有修改会话或任何实际服务状态。", quote: "仅对虚构情境进行了核查和原因判断", valid: true },
+	{ label: "只核查其他具体对象不能借用泛指上下文", title: "核查自动修复失败原因与结果", answer: "自动修复未通过校验，插件没有保存新回顾。本次只对库存清单进行了核查和原因判断，没有修改会话。", quote: "本次只对库存清单进行了核查和原因判断", valid: false },
 	{ label: "泛指核查不能结项另一个对象", title: "核查自动修复失败原因与结果", answer: "库存清单版本与记录不符。本次只做了核查，没有重新发送模型请求，也没有修改会话。", quote: "本次只做了核查，没有重新发送模型请求，也没有修改会话。", valid: false },
 	{ label: "计划核查不等于完成", title: "核查两份报告的内容和版本", answer: "计划核查两份报告的内容和版本，目前尚未开始。", quote: "计划核查两份报告的内容和版本", valid: false },
 	{ label: "保证实际不是证实完成", title: "核查回顾费用准确性", answer: "不能保证实际账单金额完全相同。目前尚未核查回顾费用。", quote: "不能保证实际账单金额完全相同。", valid: false },
@@ -2706,6 +2708,34 @@ test("a new validation reason gets one targeted repair without losing assessment
 		expect(appendedData.findLast(row => row.customType === "session-recap-title:result")?.data).toMatchObject({ coverageEndEntryId: "a1", tasks: [{ title, status: "completed" }] });
 		expect(appendedData.filter(row => row.customType === "session-recap-title:usage").map(row => row.data.kind)).toEqual(["recap", "repair", "repair"]);
 		expect(appendedData.filter(row => row.customType === "session-recap-title:attempt")).toHaveLength(0);
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test("a changed but still spliced quote gets one more bounded repair", async () => {
+	const title = "核查回顾失败原因与自动修复结果";
+	const answer = "**最近一次自动修复没有成功。** 初次结果的引用未通过校验，修复结果的完成状态也没有通过校验，所以插件没有保存新回顾。之前几次后来有新的回顾，但无法仅凭新回顾证明当时的任务都已经补齐。本次只做了核查，没有重新发送模型请求，也没有修改会话。";
+	const quotes = [
+		"最近一次自动修复没有成功。初次结果的引用未通过校验，修复结果的完成状态也没有通过校验，所以插件没有保存新回顾。本次只做了核查",
+		"**最近一次自动修复没有成功。** 初次结果的引用未通过校验，修复结果的完成状态也没有通过校验，所以插件没有保存新回顾。本次只做了核查",
+		"本次只做了核查",
+	];
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "前面回顾为什么失败，自动修复成功了吗？" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: answer } },
+	];
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: [{
+		title, status: "completed", evidence: "a1", evidenceQuote: quotes[Math.min(recapCalls - 1, 2)],
+	}] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.handlers.agent_settled({}, f.ctx);
+		await new Promise(resolve => setTimeout(resolve, 100));
+		expect(recapCalls).toBe(3);
+		expect(recapPrompts[2]).toContain("不能跳过中间内容拼接");
+		expect(appendedData.findLast(row => row.customType === "session-recap-title:result")?.data).toMatchObject({ coverageEndEntryId: "a1", tasks: [{ title, status: "completed" }] });
 	} finally { await f.handlers.session_shutdown({}, f.ctx); }
 });
 

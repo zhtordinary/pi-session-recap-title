@@ -1267,7 +1267,8 @@ function sameCheckSubject(title: string, text: string): boolean {
 }
 
 function genericCompletedCheck(text: string): boolean {
-	return /^(?:本次|本轮|这次)(?:我|我们)?(?:只|仅)?(?:做了|进行了|完成了)(?:一次|一项)?(?:核查|检查)(?:工作)?$/u.test(text.trim());
+	const part = text.replace(/[*_`]/gu, "").replace(/^\s*\d+[.、]\s*/u, "").trim();
+	return /^(?:(?:本次|本轮|这次)(?:我|我们)?(?:操作范围)?[：:]?)?(?:只|仅)?(?:对(?:虚构情境|当前问题|上述问题|本次情况|相关事项))?(?:做了|进行了|完成了)(?:一次|一项)?(?:核查|检查)(?:(?:和|及|与)原因判断)?(?:工作)?$/u.test(part);
 }
 
 // shortcut: completion wording is recognized in Chinese and English; upgrade with verified multilingual evidence.
@@ -1758,7 +1759,9 @@ function missingOpenTasks(evidence: RecapEvidence, rawTasks: unknown[], previous
 				const supplied = rawTasks.some(raw => {
 					if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
 					const item = raw as Record<string, unknown>;
-					return item.status === "pending" && item.evidence === turn.answerId && Boolean(canonicalEvidenceQuote(part, item.evidenceQuote));
+					const quote = canonicalEvidenceQuote(turn.answer, item.evidenceQuote);
+					const core = part.trim().replace(/^(?:但是|不过|然而|而|但)/u, "").trim();
+					return item.status === "pending" && item.evidence === turn.answerId && Boolean(quote && (core.includes(quote) || quote.includes(core)));
 				});
 				const retained = previous.some(task => task.status === "pending" && recapTerms(task.title).filter(term => part.toLocaleLowerCase().includes(term)).length >= 2
 					&& !rawTasks.some(raw => raw && typeof raw === "object" && !Array.isArray(raw) && (raw as Record<string, unknown>).id === task.id));
@@ -2011,7 +2014,7 @@ function buildRecapPrompt(window: ConversationDeltaWindow, covered: RecapTurn[],
 
 function buildRecapRepairPrompt(originalPrompt: string, invalidText: string, reason: RecapParseOutcome["reason"], disputedTaskIds?: string[], failedTasks?: string[], scopeReviewTasks?: RecapTask[]): string {
 	const guidance: Partial<Record<RecapParseOutcome["reason"], string>> = {
-		"invalid-quote": "引文与对应回答不一致或长度不合法；逐字核对标点和空白，只复制连续原文。并列事项共用句尾状态时，须连同并列列表和句尾状态完整引用，不能添加省略号或只引用事项名。",
+		"invalid-quote": "引文与对应回答不一致或长度不合法；逐字核对标点和空白，只复制连续原文，不能跳过中间内容拼接。需要不同位置的证据时选择能直接支持该任务的短原句，不要合并句子。并列事项共用句尾状态时，须连同并列列表和句尾状态完整引用，不能添加省略号或只引用事项名。",
 		"invalid-evidence": "任务引用的不是允许该变更的最终回答；不要使用用户消息或已覆盖回答新增、重开任务。",
 		"invalid-status": "引文未明确支持所选状态或含相反表述；选择直接支持状态的短原文，否则不要变更。",
 		"invalid-identity": "任务身份无法确认；已完成任务的更名需引文同时包含原名和新名，新任务省略 id。",
@@ -2182,6 +2185,7 @@ async function generateRecapAndTitle(
 				}
 				const newQuoteOrStatusProblem = problem.reason === "invalid-quote"
 					? repaired.reason === "invalid-completion-status" || repaired.reason === "invalid-different-deliverable"
+						|| (repaired.reason === "invalid-quote" && repairedText !== invalidText)
 					: problem.reason === "invalid-completion-status" && repaired.reason === "invalid-quote";
 				if (attempt === 0 && !disputed.length && !repaired.disputedTaskIds?.length && newQuoteOrStatusProblem) {
 					problem = repaired;
