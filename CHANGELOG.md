@@ -1,13 +1,5 @@
 # Changelog
 
-## 1.0.13
-
-- Resolve uniquely matching continuous evidence when only bold formatting or Chinese punctuation-adjacent spacing differs, without accepting rewritten, ambiguous, numeric or code-block quotes.
-- Recognize completed, same-subject checks and distinguish a failed finding from an unfinished investigation; keep planned work and separate implementation uncompleted.
-- Permit one additional bounded repair for a changed but still invalid quote, or a newly exposed quote, completion or task-identity validation problem; preserve disputed identities and record each request's usage.
-- Recognize explicit requests to explain remaining work when validating new pending items.
-- Avoid interpreting “保证实际” as “证实” completion evidence.
-
 ## 1.0.12
 
 - Accept a direct character-count result as completion for its named item, including `uvwxyz：6 个字符` and `uvwxyz 共 6 个字符`, while retaining separately requested pending items even when the request quote names only the counting action; reject unrequested, hypothetical, negated, or different-subject counts.
