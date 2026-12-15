@@ -4,6 +4,7 @@
 
 - Link a final answer that follows “continue” to its effective user request so that a supported title correction is accepted, including across a Recap coverage boundary.
 - Ground task updates in quoted spans of final visible answers and explicit user requests, distinguish delivered assessments from unstarted implementation, preserve separate pending metadata (`pendingTasks` and `taskOrder`) alongside ordinary tasks, and track unresolved or disputed task IDs across turns (`unresolvedTaskIds` and `disputedTaskIds`) until verified.
+- Reconcile completed subtasks and blocked acceptance with their existing identities; keep production release pending only when it is explicitly requested or already part of the unresolved work.
 
 ## 1.0.10
 

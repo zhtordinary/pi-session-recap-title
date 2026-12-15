@@ -27,7 +27,9 @@ A feasibility question or proposed plan does not start the work it describes.
 When the user explicitly requests an independent assessment and receives it,
 Recap records that assessment as completed, without marking the proposed work
 as started. Task changes cite a final visible answer that supports the scope
-and status.
+and status. New pending work must be grounded in a user request. A production
+release is tracked when explicitly requested or already part of an unresolved
+release task; candidate acceptance alone does not imply a production switch.
 
 Each update reads new turns on the current branch and a bounded selection of
 covered evidence about the main goal and unresolved tasks. Covered evidence
