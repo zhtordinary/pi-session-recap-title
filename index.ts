@@ -2655,7 +2655,7 @@ export function isSessionArchivePending(ctx: ExtensionContext): boolean {
 	} catch { return true; }
 }
 
-const PLUGIN_BUILD_TAG = "recap-evidence-v2"; // version marker for load verification
+const PLUGIN_BUILD_TAG = "recap-evidence-v3"; // version marker for load verification
 
 function recapCacheSessionId(sessionId: string, model: Model, reasoning: AuxiliaryReasoning | undefined): string {
 	// Provider cache keys are limited to 64 chars; hash session identity and
@@ -3487,7 +3487,7 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	pi.registerCommand("recap", {
-		description: "Generate or update the cumulative recap and global session title",
+		description: `Generate or update the cumulative recap and global session title (${PLUGIN_BUILD_TAG})`,
 		handler: async (_args, ctx) => {
 			clearFirstTitleTimer();
 			invalidatePendingRecap();
