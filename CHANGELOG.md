@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.13
+
+- Resolve uniquely matching continuous evidence and missing assistant references without accepting rewritten, ambiguous, numeric or code-block quotes; bind reviewer approvals to the reviewer's exact supporting text.
+- Bind completed checks to the requested subject and the same final answer, distinguishing failed findings from unfinished investigations or separate implementation.
+- Use a bounded independent evidence review for ambiguous new assessments; require exact supporting text and restrict any corrected title to a narrower, non-operational scope.
+- Retain both completed checks and explicitly requested remaining work instead of silently omitting either.
+- Permit one additional bounded repair for changed invalid quotes or completion evidence and newly exposed validation problems; preserve disputed identities and record each request's usage.
+- Distinguish one pending action from its repeated wording and dependent state, retain separate named tasks, and reject conditional future actions; narrow unsupported compound pending titles only to their directly evidenced action.
+- Retain a directly preceding unfinished-work heading as part of a continuous pending quote and revalidate a complementary completed/pending pair when repairs omit each other's valid item.
+- Preserve explicitly delivered hypothetical assessments as condition-bound judgments, not real-world verification, and do not advance an empty recap when such a result is omitted.
+- Avoid interpreting “保证实际” as “证实” completion evidence.
+
 ## 1.0.12
 
 - Accept a direct character-count result as completion for its named item, including `uvwxyz：6 个字符` and `uvwxyz 共 6 个字符`, while retaining separately requested pending items even when the request quote names only the counting action; reject unrequested, hypothetical, negated, or different-subject counts.
