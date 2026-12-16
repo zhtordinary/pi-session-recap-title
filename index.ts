@@ -91,13 +91,16 @@ type RecapModelConfig = {
 	model?: string;
 	thinkingLevel: RecapThinkingLevel;
 	responseSpeed?: ResponseSpeed;
+	maxRetries: number;
 };
 type RecapUsageKind = "recap" | "title";
 type RecapResponse = { provider?: string; model?: string; responseModel?: string; usage?: unknown };
 type PersistRecapUsage = (kind: RecapUsageKind, model: Model, response: RecapResponse) => void;
 
 const RECAP_THINKING_LEVELS: readonly RecapThinkingLevel[] = ["auto", "off", "minimal", "low", "medium", "high", "xhigh", "max"];
-const DEFAULT_RECAP_CONFIG: RecapModelConfig = { mode: "follow", thinkingLevel: "low" };
+const DEFAULT_RECAP_MAX_RETRIES = 1;
+const MAX_RECAP_MAX_RETRIES = 5;
+const DEFAULT_RECAP_CONFIG: RecapModelConfig = { mode: "follow", thinkingLevel: "low", maxRetries: DEFAULT_RECAP_MAX_RETRIES };
 
 type RecapReason = "manual" | "count";
 type RecapTaskStatus = "active" | "completed" | "paused" | "blocked" | "pending";
@@ -299,9 +302,14 @@ function readRecapModelConfig(): RecapModelConfig {
 		const thinkingLevel = RECAP_THINKING_LEVELS.includes(value.thinkingLevel as RecapThinkingLevel)
 			? value.thinkingLevel as RecapThinkingLevel
 			: DEFAULT_RECAP_CONFIG.thinkingLevel;
+		const retry = value.retry && typeof value.retry === "object" && !Array.isArray(value.retry) ? (value.retry as Record<string, unknown>).maxRetries : undefined;
+		const maxRetries = typeof retry === "number" && Number.isInteger(retry) && retry >= 0 && retry <= MAX_RECAP_MAX_RETRIES
+			? retry
+			: DEFAULT_RECAP_MAX_RETRIES;
 		return {
 			mode,
 			thinkingLevel,
+			maxRetries,
 			...(value.responseSpeed === "fast" || value.responseSpeed === "ultrafast" || value.responseSpeed === "standard" ? { responseSpeed: value.responseSpeed } : {}),
 			...(typeof value.provider === "string" ? { provider: value.provider.trim() } : {}),
 			...(typeof value.model === "string" ? { model: value.model.trim() } : {}),
@@ -315,6 +323,7 @@ type RecapModelSelection = {
 	model: Model;
 	reasoning: AuxiliaryReasoning | undefined;
 	responseSpeed?: ResponseSpeed;
+	maxRetries: number;
 	fixed: boolean;
 };
 
@@ -364,7 +373,7 @@ function resolveRecapModel(ctx: ExtensionContext, overrideSpec?: string): RecapM
 		if (!model) throw new Error("No active model is available for recap generation");
 	}
 	validateRecapModel(model, fixed);
-	return { model, reasoning: resolveRecapReasoning(ctx, model, config), responseSpeed: config.responseSpeed, fixed };
+	return { model, reasoning: resolveRecapReasoning(ctx, model, config), responseSpeed: config.responseSpeed, maxRetries: config.maxRetries, fixed };
 }
 
 function responseSpeedPayload(pi: ExtensionAPI, selection: RecapModelSelection) {
@@ -1312,6 +1321,7 @@ async function generateRecapAndTitle(
 				cacheRetention: "short",
 				sessionId: recapCacheSessionId(sessionId, model, reasoning),
 				reasoning,
+				maxRetries: selection.maxRetries,
 				onPayload: responseSpeedPayload(pi, selection),
 			},
 		);
@@ -1500,7 +1510,7 @@ async function generateTitleFromConversation(
 			env: auth.env,
 			signal: deadline,
 			cacheRetention: "none",
-			reasoning, onPayload: responseSpeedPayload(pi, selection),
+			reasoning, maxRetries: selection.maxRetries, onPayload: responseSpeedPayload(pi, selection),
 		},
 	);
 	persistUsage("title", model, response);

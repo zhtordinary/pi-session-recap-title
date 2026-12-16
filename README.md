@@ -8,7 +8,7 @@ The package owns title generation, recap generation, incremental coverage, task-
 
 The package requires Pi Agent Core 1.7 or later, `@earendil-works/pi-ai`, and `@earendil-works/pi-coding-agent`.
 
-Configuration is stored in the host Agent data directory under `session-recap-title/`. The supported model settings are the package model mode, provider/model selection, `thinkingLevel`, and `responseSpeed`. The package also emits `pi-web:response-speed-tier:v1` for host-controlled service-tier selection.
+Configuration is stored in the host Agent data directory under `session-recap-title/`. The supported model settings are the package model mode, provider/model selection, `thinkingLevel`, `responseSpeed`, and `retry.maxRetries` (0–5 additional provider-request retries). The package also emits `pi-web:response-speed-tier:v1` for host-controlled service-tier selection.
 
 The command-line flags are:
 
@@ -23,11 +23,11 @@ The commands are:
 
 ## Recap contract
 
-Each normal recap request makes one model call. The model returns a JSON object with an optional `title` and a `tasks` array. Each task has a non-empty `title`, one of `active`, `completed`, `paused`, `blocked`, or `pending`, and an optional unique `id` no longer than 80 characters. The package checks only this structure and leaves task meaning to the model.
+Each normal recap request makes one logical model request, with the configured provider retry count applied to failed requests. The model returns a JSON object with an optional `title` and a `tasks` array. Each task has a non-empty `title`, one of `active`, `completed`, `paused`, `blocked`, or `pending`, and an optional unique `id` no longer than 80 characters. The package checks only this structure and leaves task meaning to the model.
 
 The saved result uses one `tasks` array for every status. The display uses `○` for the title, `◐` for active tasks, `✓` for completed tasks, `○` for paused tasks, `✗` for blocked tasks, and `⋯` for pending tasks. Stable task IDs use the `task-h` prefix; saved numeric IDs remain readable.
 
-A valid empty task array advances the coverage boundary without replacing the saved display. A failed request or malformed response is fail-soft: it leaves the saved recap and coverage boundary unchanged, and a later conversation delta can try again. An explicitly configured fallback is used at most once and only for an unavailable or failed primary request; malformed model output ends the current update without another model call.
+A valid empty task array advances the coverage boundary without replacing the saved display. A failed request or malformed response is fail-soft: it leaves the saved recap and coverage boundary unchanged, and a later conversation delta can try again. An explicitly configured fallback is used at most once and only for an unavailable or failed primary request; malformed model output ends the current update without another logical request.
 
 Coverage advances through contiguous conversation windows. Covered evidence is selected only to bound model context, while the current delta owns the coverage boundary. Titles are normalized to a short searchable form: Chinese-oriented titles use 4–24 display units, space-separated titles use 2–12 words, and one ASCII colon becomes a full-width `：`.
 
