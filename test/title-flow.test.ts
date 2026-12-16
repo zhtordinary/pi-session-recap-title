@@ -58,7 +58,7 @@ let recapSimpleImpl: () => Promise<unknown> = async () => ({
 mock.module("@earendil-works/pi-ai/compat", () => ({
 	completeSimple: (_model: unknown, opts: { messages?: Array<{ content?: Array<{ text?: string }> }> }, options?: { reasoning?: string; maxTokens?: number; cacheRetention?: string; sessionId?: string; signal?: AbortSignal }) => {
 		const prompt = opts?.messages?.[0]?.content?.[0]?.text ?? "";
-		const kind: CallKind = prompt.includes("<conversation-delta>") ? "recap" : "title";
+		const kind: CallKind = prompt.includes("<conversation-delta>") || prompt.includes("独立证据校验者") ? "recap" : "title";
 		if (kind === "title") {
 			titleCalls++;
 			lastPrompt = prompt;
@@ -1324,6 +1324,88 @@ test.each([
 	} finally { await f.handlers.session_shutdown({}, f.ctx); }
 });
 
+test.each([
+	{ request: "请检查状态，并说清楚剩余工作。", valid: true },
+	{ request: "请检查状态，不要说清楚剩余工作。", valid: false },
+])("an explicit remaining-work inventory retains the unloaded extension: $valid", async ({ request, valid }) => {
+	const title = "检查扩展状态";
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: request } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "状态检查已完成，扩展在当前进程尚未重新加载，这次没有重启服务。" } },
+	];
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: [
+		{ title: "检查状态", status: "completed", evidence: "a1", evidenceQuote: "状态检查已完成" },
+		{ title: "重新加载扩展", status: "pending", evidence: "a1", evidenceQuote: "扩展在当前进程尚未重新加载", requestEvidence: "u1", requestQuote: "说清楚剩余工作" },
+	] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.commands.recap("", f.ctx);
+		const saved = appendedData.filter(row => row.customType === "session-recap-title:result");
+		if (valid) expect(saved[0]?.data).toMatchObject({ coverageEndEntryId: "a1", pendingTasks: [{ title: "重新加载扩展", status: "pending" }] });
+		else expect(saved).toHaveLength(0);
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test.each(["扩展在当前进程尚未重新加载", "扩展在当前进程尚未重新加载；这次没有重启服务。"])("remaining-work inventory cannot silently omit an explicitly unfinished item: %s", async (quote) => {
+	const title = "检查扩展状态";
+	const request = "请检查状态，并说清楚剩余工作。";
+	const answer = "状态检查已完成。回顾保存成功，但是扩展在当前进程尚未重新加载；这次没有重启服务。用户没有要求正式发布，不能把发布写为待办。";
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u0", type: "message", message: { role: "user", content: "请整理离线文档。" } },
+		{ id: "a0", type: "message", message: { role: "assistant", content: "离线文档已完成并交付。" } },
+		{ id: "r0", type: "custom", customType: "session-recap-title:result", data: { title, recap: "文档已交付", tasks: [{ id: "old", title: "离线文档", status: "completed" }], revision: 1, coverageEndEntryId: "a0" } },
+		{ id: "u1", type: "message", message: { role: "user", content: request } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: answer } },
+	];
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: lastRecapPrompt.includes("<invalid-output>") ? [
+		{ title: "检查状态", status: "completed", evidence: "a1", evidenceQuote: "状态检查已完成" },
+		{ title: "重新加载扩展", status: "pending", evidence: "a1", evidenceQuote: quote, requestEvidence: "u1", requestQuote: request },
+	] : [] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.handlers.agent_settled({}, f.ctx);
+		await new Promise(resolve => setTimeout(resolve, 60));
+		expect(recapCalls).toBe(2);
+		expect(appendedData.findLast(row => row.customType === "session-recap-title:result")?.data).toMatchObject({ coverageEndEntryId: "a1", pendingTasks: [{ title: "重新加载扩展", status: "pending" }] });
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test.each([
+	{ label: "prohibited inventory", request: "请检查状态，不要说清楚剩余工作。", answer: "状态检查已完成，扩展在当前进程尚未重新加载。" },
+	{ label: "absence of a problem is not pending work", request: "请检查状态，并说清楚剩余工作。", answer: "状态检查已完成，系统尚未出现问题。" },
+	{ label: "production switch was not requested", request: "请检查状态，并说清楚剩余工作。", answer: "状态检查已完成，生产版本尚未正式切换；用户没有要求正式发布。" },
+])("inventory coverage does not invent unrequested work: $label", async ({ request, answer }) => {
+	const title = "检查扩展状态";
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u0", type: "message", message: { role: "user", content: "请整理离线文档。" } },
+		{ id: "a0", type: "message", message: { role: "assistant", content: "离线文档已完成并交付。" } },
+		{ id: "r0", type: "custom", customType: "session-recap-title:result", data: { title, recap: "文档已交付", tasks: [{ id: "old", title: "离线文档", status: "completed" }], revision: 1, coverageEndEntryId: "a0" } },
+		{ id: "u1", type: "message", message: { role: "user", content: request } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: answer } },
+	];
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: [
+		{ title: "检查状态", status: "completed", evidence: "a1", evidenceQuote: "状态检查已完成" },
+	] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.handlers.agent_settled({}, f.ctx);
+		await new Promise(resolve => setTimeout(resolve, 60));
+		expect(recapCalls).toBe(1);
+		const saved = appendedData.findLast(row => row.customType === "session-recap-title:result")?.data;
+		expect(saved?.coverageEndEntryId).toBe("a1");
+		expect(saved?.pendingTasks ?? []).toHaveLength(0);
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
 test.each([false, true])("a candidate delivery request does not invent a formal production switch (explicit=%s)", async (explicit) => {
 	const title = "草稿生命周期修复";
 	const gate = { id: "stable-gate", title: "候选版本验收", status: "blocked" };
@@ -2529,6 +2611,367 @@ test.each([
 });
 
 test.each([
+	{ label: "已核查明确是完成的核查", title: "核查两份报告的内容和版本", answer: "我已核查两份报告的内容和版本，检查结果一致。此项检查没有修改报告正文。", quote: "我已核查两份报告的内容和版本，检查结果一致。", valid: true },
+	{ label: "任务省略数量仍是同一报告核查", title: "核查报告内容和版本", answer: "我已核查两份报告的内容和版本，检查结果一致。此项检查没有修改报告正文。", quote: "我已核查两份报告的内容和版本，检查结果一致。", valid: true },
+	{ label: "用量核对支持费用准确性核查", request: "当前用量面板里的回顾费用可以保证准确吗？", title: "核查回顾费用准确性", answer: "**不能保证它与实际支付费用相同。** 我核对了当前会话的用量：已记录的 18 条请求，与面板计算结果一致。面板显示的金额只是本地估价，无法确认服务商是否收取了没有返回用量的请求。本次只核对了用量字段，没有发起其他模型请求。", quote: "我核对了当前会话的用量：已记录的 18 条请求，与面板计算结果一致。面板显示的金额只是本地估价，无法确认服务商是否收取了没有返回用量的请求。", valid: true },
+	{ label: "请求分别提到的两个对象不可互相借用", request: "请检查自动修复和当前库存清单。", title: "核查自动修复失败原因与结果", answer: "自动修复未通过校验，插件没有保存新回顾。本次已核对当前库存清单，没有修改会话。", quote: "本次已核对当前库存清单", valid: false },
+	{ label: "回答为泛指请求补充状态检查对象", request: "请检查状态。", title: "检查回顾保存状态", answer: "状态检查已完成。回顾保存成功，但是扩展在当前进程尚未重新加载；这次没有重启服务。用户没有要求正式发布，不能把发布写为待办。", quote: "状态检查已完成。回顾保存成功", valid: true },
+	{ label: "完整盘点请求不改变检查对象", request: "请检查状态，并说清楚剩余工作。", title: "检查回顾状态", answer: "状态检查已完成。回顾保存成功。", quote: "状态检查已完成。", valid: true },
+	{ label: "自然提问与具体报告核查关联", request: "能确认这些报告的内容和版本吗？", title: "核查两份报告的内容和版本", answer: "我已核查两份报告的内容和版本，检查结果一致。此项检查只涉及文件元数据，没有修改报告正文，也没有执行发布。", quote: "我已核查两份报告的内容和版本，检查结果一致。", valid: true },
+	{ label: "检查了明确是完成的检查", title: "检查两份报告的内容和版本", answer: "我检查了两份报告的内容和版本，检查结果一致。此项检查没有修改报告正文。", quote: "我检查了两份报告的内容和版本，检查结果一致。", valid: true },
+	{ label: "泛指核查与同一回答的失败结论共同证明完成", title: "核查自动修复失败原因与结果", answer: "自动修复未通过校验，插件没有保存新回顾。本次只做了核查，没有重新发送模型请求，也没有修改会话。", quote: "本次只做了核查，没有重新发送模型请求，也没有修改会话。", valid: true },
+	{ label: "真实页面回答的操作范围支持核查结项", title: "核查虚构回顾失败与自动修复原因", answer: "**结论：第一次失败的直接原因是引用格式不匹配；自动修复随后因完成状态校验未通过而失败。**\n\n具体来说：\n\n1. **第一次回顾失败**：提交内容中的引用格式与预期格式不一致，因此未通过引用格式校验。\n2. **自动修复失败**：虽然触发了自动修复流程，但最终的完成状态校验没有通过，所以不能判定修复成功。\n3. **本次操作范围**：仅对虚构情境进行了核查和原因判断，没有重发请求，也没有修改会话或任何实际服务状态。", quote: "仅对虚构情境进行了核查和原因判断", valid: true },
+	{ label: "真实页面回答的上述原因指代前文", title: "核查虚构回顾失败与自动修复原因", answer: "**结论：本次虚构回顾及自动修复均未成功，失败原因分别是引用格式不匹配，以及完成状态校验未通过。**\n\n- **第一次回顾失败**：引用格式与要求的格式不一致，导致回顾结果无法通过格式校验。\n- **自动修复失败**：虽然触发了自动修复流程，但最终的“完成状态”校验未通过，因此不能视为修复成功。\n- **本次操作范围**：仅对上述失败原因和结果进行了核查；没有重发请求，也没有修改会话。", quote: "仅对上述失败原因和结果进行了核查", valid: true },
+	{ label: "泛指名词加完成核查指代同一请求", request: "请判断虚构回顾失败的原因及自动修复结果，最后说明本次只做了核查。", title: "核查虚构回顾失败与自动修复原因", answer: "**结论：本次虚构回顾失败是两个独立校验未通过所致；自动修复也因完成状态校验失败而未能完成。**\n\n- 第一次失败：引用格式与要求的格式不匹配，因此回顾结果未通过引用格式校验。\n- 自动修复失败：虽然进入了修复流程，但最终完成状态校验未通过，所以不能判定修复成功。\n- 本次仅进行了情况核查，没有重发请求，也没有修改会话。", quote: "本次仅进行了情况核查", valid: true },
+	{ label: "其他具体对象加情况仍是其他对象", request: "请判断虚构回顾失败的原因及自动修复结果，最后说明本次只做了核查。", title: "核查虚构回顾失败与自动修复原因", answer: "虚构回顾的自动修复没有成功。本次仅进行了库存情况核查，没有重发请求，也没有修改会话。", quote: "本次仅进行了库存情况核查", valid: false },
+	{ label: "泛指条件核查关联前述结论", request: "请判断虚构回顾失败的原因及自动修复结果。", title: "核查虚构回顾失败原因及自动修复结果", answer: "虚构回顾第一次因引用不匹配而失败，自动修复因状态校验失败而失败。本次只进行了条件核查，没有重发请求。", quote: "本次只进行了条件核查", valid: true },
+	{ label: "具体库存条件不能代替回顾核查", request: "请判断虚构回顾失败的原因及自动修复结果。", title: "核查虚构回顾失败原因及自动修复结果", answer: "虚构回顾的自动修复失败。本次只进行了库存条件核查，没有重发请求。", quote: "本次只进行了库存条件核查", valid: false },
+	{ label: "假设进行核查不能结项", title: "核查虚构回顾失败与自动修复原因", answer: "虚构回顾的自动修复没有成功。假如已经对上述失败原因进行了核查，也仅为示例；实际尚未进行核查。", quote: "假如已经对上述失败原因进行了核查", valid: false },
+	{ label: "明确未进行核查不能结项", title: "核查虚构回顾失败与自动修复原因", answer: "虚构回顾的自动修复没有成功。本次并未对上述失败原因和结果进行核查，后续仍需确认。", quote: "本次并未对上述失败原因和结果进行核查", valid: false },
+	{ label: "只核查其他具体对象不能借用泛指上下文", title: "核查自动修复失败原因与结果", answer: "自动修复未通过校验，插件没有保存新回顾。本次只对库存清单进行了核查和原因判断，没有修改会话。", quote: "本次只对库存清单进行了核查和原因判断", valid: false },
+	{ label: "当前加其他具体对象不是泛指", title: "核查自动修复失败原因与结果", answer: "自动修复未通过校验，插件没有保存新回顾。本次只对当前库存清单进行了核查和原因判断，没有修改会话。", quote: "本次只对当前库存清单进行了核查和原因判断", valid: false },
+	{ label: "围绕另一个对象的检查不能结项", title: "核查自动修复失败原因与结果", answer: "自动修复未通过校验，插件没有保存新回顾。本次围绕库存清单做了检查，没有修改会话。", quote: "本次围绕库存清单做了检查", valid: false },
+	{ label: "检查动词之后的对象也要绑定", title: "核查自动修复失败原因与结果", answer: "自动修复未通过校验，插件没有保存新回顾。本次已核查库存清单，没有修改会话。", quote: "本次已核查库存清单", valid: false },
+	{ label: "独立事项已完成不能绕过对象绑定", title: "核查自动修复失败原因与结果", answer: "自动修复未通过校验，插件没有保存新回顾。本次已完成对库存清单的核查，没有修改会话。", quote: "本次已完成对库存清单的核查", valid: false },
+	{ label: "同一对象核查已完成仍能结项", title: "核查报告版本", answer: "报告版本核查已完成，确认版本一致。", quote: "报告版本核查已完成", valid: true },
+	{ label: "泛指核查不能结项另一个对象", title: "核查自动修复失败原因与结果", answer: "库存清单版本与记录不符。本次只做了核查，没有重新发送模型请求，也没有修改会话。", quote: "本次只做了核查，没有重新发送模型请求，也没有修改会话。", valid: false },
+	{ label: "计划核查不等于完成", title: "核查两份报告的内容和版本", answer: "计划核查两份报告的内容和版本，目前尚未开始。", quote: "计划核查两份报告的内容和版本", valid: false },
+	{ label: "保证实际不是证实完成", title: "核查回顾费用准确性", answer: "不能保证实际账单金额完全相同。目前尚未核查回顾费用。", quote: "不能保证实际账单金额完全相同。", valid: false },
+	{ label: "明确证实仍是完成", title: "核查回顾费用准确性", answer: "经核查，已证实回顾费用与记录一致。", quote: "经核查，已证实回顾费用与记录一致。", valid: true },
+	{ label: "尚未核查不等于完成", title: "核查两份报告的内容和版本", answer: "两份报告的内容和版本尚未核查，目前只整理准备清单。", quote: "两份报告的内容和版本尚未核查", valid: false },
+	{ label: "另一个对象的核查不能结项", title: "核查报告的内容和版本", answer: "我已核查库存清单的内容和版本，报告仍未开始核查。", quote: "我已核查库存清单的内容和版本", valid: false },
+	{ label: "同一对象的其他方面不能结项", request: "请核查报告的内容和版本。", title: "核查报告版本", answer: "已核查报告内容，本次不涉及版本。", quote: "已核查报告内容", valid: false },
+	{ label: "核查与修复不等于只完成核查", title: "核查并修复报告版本问题", answer: "我已核查报告版本问题，修复尚未开始。", quote: "我已核查报告版本问题", valid: false },
+	{ label: "明确未完成该核查", title: "核查报告版本", answer: "报告版本尚未通过校验，本次核查尚未完成。", quote: "报告版本尚未通过校验，本次核查尚未完成。", valid: false },
+	{ label: "独立事项完成不能带过待检查对象", title: "核查报告版本", answer: "报告版本尚未通过校验，本次只做了库存清单核查。", quote: "报告版本尚未通过校验", valid: false },
+])("assessment completion recognizes only completed, same-subject checks: $label", async (item) => {
+	const { title, answer, quote, valid } = item;
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "request" in item ? item.request : `请${title}。` } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: answer } },
+	];
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: [
+		{ title, status: "completed", evidence: "a1", evidenceQuote: quote },
+	] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.handlers.agent_settled({}, f.ctx);
+		await new Promise(resolve => setTimeout(resolve, 60));
+		const saved = appendedData.filter(row => row.customType === "session-recap-title:result");
+		if (valid) expect(saved[0]?.data).toMatchObject({ coverageEndEntryId: "a1", tasks: [{ title, status: "completed" }] });
+		else expect(saved).toHaveLength(0);
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test.each([
+	{ label: "unique markdown-only difference", answer: "**已核查报告版本。** 本次没有修改文件。", quote: "已核查报告版本。本次没有修改文件。", valid: true },
+	{ label: "ambiguous repeated markdown passage", answer: "**已核查报告版本。** 本次没有修改文件。**已核查报告版本。** 本次没有修改文件。", quote: "已核查报告版本。本次没有修改文件。", valid: false },
+	{ label: "missing words cannot be spliced", answer: "**已核查报告版本。** 仍需复核。本次没有修改文件。", quote: "已核查报告版本。本次没有修改文件。", valid: false },
+	{ label: "a contradictory finding cannot be rewritten", answer: "**已核查报告版本。** 存在问题。", quote: "已核查报告版本。没有问题。", valid: false },
+	{ label: "arithmetic operators are not markdown", answer: "已核查报告版本中的 x**y**z 计算结果。", quote: "已核查报告版本中的 xyz 计算结果。", valid: false },
+	{ label: "decimal spacing cannot be changed", answer: "已核查报告版本：3. 14 与旧记录相同。", quote: "已核查报告版本：3.14 与旧记录相同。", valid: false },
+	{ label: "code fence markers are not emphasis", answer: "已核查报告版本：\n```\n**状态已完成。** 本次工作已交付。\n```", quote: "状态已完成。本次工作已交付。", valid: false },
+	{ label: "different fence kinds do not close a code fence", answer: "已核查报告版本：\n```\n~~~\n**状态已完成。** 本次工作已交付。\n```", quote: "状态已完成。本次工作已交付。", valid: false },
+	{ label: "a closed code fence does not block later prose", answer: "示例：\n```\n示例内容\n```\n**已核查报告版本。** 本次没有修改文件。", quote: "已核查报告版本。本次没有修改文件。", valid: true },
+])("a quote may recover only a unique contiguous markdown passage: $label", async ({ answer, quote, valid }) => {
+	const title = "核查报告版本";
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "请核查报告版本。" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: answer } },
+	];
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: [
+		{ title, status: "completed", evidence: "a1", evidenceQuote: quote },
+	] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.handlers.agent_settled({}, f.ctx);
+		await new Promise(resolve => setTimeout(resolve, 60));
+		const saved = appendedData.filter(row => row.customType === "session-recap-title:result");
+		if (valid) {
+			expect(recapCalls).toBe(1);
+			expect(saved[0]?.data).toMatchObject({ coverageEndEntryId: "a1", tasks: [{ title, status: "completed" }] });
+		} else {
+			expect(recapCalls).toBe(2);
+			expect(saved).toHaveLength(0);
+		}
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test("completed checks are not silently omitted when remaining work is listed", async () => {
+	const title = "回顾机制与使用说明";
+	const request = "请检查状态，并说清楚剩余工作。";
+	const answer = "状态检查已完成。回顾保存成功，但是扩展在当前进程尚未重新加载；这次没有重启服务。";
+	const check = { title: "检查回顾状态", status: "completed", evidence: "a1", evidenceQuote: "状态检查已完成。" };
+	const pending = { title: "重新加载扩展", status: "pending", evidence: "a1", evidenceQuote: "扩展在当前进程尚未重新加载", requestEvidence: "u1", requestQuote: request };
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: request } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: answer } },
+	];
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: recapCalls === 1 ? [pending] : [check, pending] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.handlers.agent_settled({}, f.ctx);
+		await new Promise(resolve => setTimeout(resolve, 100));
+		expect(recapCalls).toBe(2);
+		expect(recapPrompts[1]).toContain("核查");
+		const saved = appendedData.findLast(row => row.customType === "session-recap-title:result")?.data;
+		expect(saved).toMatchObject({ tasks: [{ title: check.title, status: "completed" }], pendingTasks: [{ title: pending.title, status: "pending" }] });
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test("coverage repairs are bounded and must retain both completed and pending work", async () => {
+	const title = "回顾机制与使用说明";
+	const request = "请检查状态，并说清楚剩余工作。";
+	const answer = "状态检查已完成。回顾保存成功，但是扩展在当前进程尚未重新加载；这次没有重启服务。";
+	const check = { title: "检查回顾状态", status: "completed", evidence: "a1", evidenceQuote: "状态检查已完成。" };
+	const pending = { title: "重新加载扩展", status: "pending", evidence: "a1", evidenceQuote: "扩展在当前进程尚未重新加载", requestEvidence: "u1", requestQuote: request };
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: request } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: answer } },
+	];
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: recapCalls === 1 ? [pending] : recapCalls === 2 ? [check] : [check, pending] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.handlers.agent_settled({}, f.ctx);
+		await new Promise(resolve => setTimeout(resolve, 100));
+		expect(recapCalls).toBe(3);
+		expect(recapPrompts[2]).toContain("待办子项");
+		const saved = appendedData.findLast(row => row.customType === "session-recap-title:result")?.data;
+		expect(saved).toMatchObject({ tasks: [{ title: check.title, status: "completed" }], pendingTasks: [{ title: pending.title, status: "pending" }] });
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test("alternating coverage errors stop after two repairs without saving", async () => {
+	const title = "回顾机制与使用说明";
+	const request = "请检查状态，并说清楚剩余工作。";
+	const answer = "状态检查已完成。回顾保存成功，但是扩展在当前进程尚未重新加载。";
+	const check = { title: "检查回顾状态", status: "completed", evidence: "a1", evidenceQuote: "状态检查已完成。" };
+	const pending = { title: "重新加载扩展", status: "pending", evidence: "a1", evidenceQuote: "扩展在当前进程尚未重新加载", requestEvidence: "u1", requestQuote: request };
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: request } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: answer } },
+	];
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: recapCalls % 2 ? [pending] : [check] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.handlers.agent_settled({}, f.ctx);
+		await new Promise(resolve => setTimeout(resolve, 100));
+		expect(recapCalls).toBe(3);
+		expect(appendedData.filter(row => row.customType === "session-recap-title:result")).toHaveLength(0);
+		expect(appendedData.filter(row => row.customType === "session-recap-title:attempt")).toHaveLength(1);
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test.each([
+	{ label: "a grounded answer can support a completed assessment", request: "请评估费用面板是否准确？", title: "评估费用面板准确性", answer: "不能保证准确。费用面板只根据本地用量估算，实际账单未知。", quote: "不能保证准确。", support: "费用面板只根据本地用量估算，实际账单未知。", revised: "评估费用面板准确性", valid: true },
+	{ label: "a fictional analysis is narrowed to its actual scope", request: "根据虚构前提判断报告甲乙内容和版本是否一致？", title: "核查报告甲乙内容和版本一致性", answer: "结论：报告甲乙的版本和内容一致。该结论仅依据虚构前提，未访问任何文件。", quote: "结论：报告甲乙的版本和内容一致。", support: "结论：报告甲乙的版本和内容一致。", revised: "根据虚构前提判断报告甲乙内容和版本一致性", valid: true },
+	{ label: "review evidence recovers one continuous markdown span", request: "根据虚构前提判断报告甲乙版本是否一致？", title: "核查报告甲乙版本", answer: "结论：\n1. **报告甲版本为 3。**\n\n2. **报告乙版本为 3。**\n以上仅依据虚构前提。", quote: "报告甲版本为 3。", support: "1. **报告甲版本为 3。**\n2. **报告乙版本为 3。**", revised: "依据虚构前提判断报告甲乙版本", valid: true },
+	{ label: "review evidence cannot splice away a contradiction", request: "根据虚构前提判断报告甲乙版本是否一致？", title: "核查报告甲乙版本", answer: "报告甲版本为 3。报告乙版本未知。报告乙版本未核查。", quote: "报告甲版本为 3。", support: "报告甲版本为 3。报告乙版本未核查。", revised: "依据虚构前提判断报告甲乙版本", valid: false },
+	{ label: "fabricated supporting text is rejected", request: "请评估费用面板是否准确？", title: "评估费用面板准确性", answer: "不能保证准确。费用面板只根据本地用量估算，实际账单未知。", quote: "不能保证准确。", support: "已经完成真实账单核查", revised: "评估费用面板准确性", valid: false },
+	{ label: "a denial cannot be overruled by the reviewer", request: "请核查报告版本。", title: "核查报告版本", answer: "报告版本尚未核查，目前无法提供结果。", quote: "报告版本尚未核查", support: "报告版本尚未核查", revised: "核查报告版本", valid: false },
+	{ label: "the reviewer cannot reuse a different subject", request: "请核查报告版本。", title: "核查报告版本", answer: "报告版本尚未通过校验，本次已核查库存清单，没有修改报告。", quote: "本次已核查库存清单", support: "本次已核查库存清单", revised: "核查报告版本", valid: false },
+	{ label: "subject mentions cannot conceal a different completed action", request: "请核查报告版本。", title: "核查报告版本", answer: "报告版本尚未通过校验，本次已核查库存清单，没有修改报告。", quote: "本次已核查库存清单", support: "报告版本尚未通过校验，本次已核查库存清单", revised: "核查报告版本", valid: false },
+	{ label: "review cannot invent execution", request: "请评估费用面板是否准确？", title: "评估费用面板准确性", answer: "不能保证准确。费用面板只根据本地用量估算，实际账单未知。", quote: "不能保证准确。", support: "费用面板只根据本地用量估算，实际账单未知。", revised: "修复并评估费用面板准确性", valid: false },
+])("assessment adjudication keeps exact evidence and scope: $label", async ({ request, title, answer, quote, support, revised, valid }) => {
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: request } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: answer } },
+	];
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify(lastRecapPrompt.includes("独立证据校验者")
+		? { decisions: [{ index: 0, supported: true, title: revised, supportQuote: support }] }
+		: { title, tasks: [{ title, status: "completed", evidence: "a1", evidenceQuote: quote }] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.handlers.agent_settled({}, f.ctx);
+		await new Promise(resolve => setTimeout(resolve, 100));
+		const saved = appendedData.filter(row => row.customType === "session-recap-title:result");
+		if (valid) expect(saved[0]?.data).toMatchObject({ tasks: [{ title: revised, status: "completed" }], coverageEndEntryId: "a1" });
+		else expect(saved).toHaveLength(0);
+		expect(recapCalls).toBeLessThanOrEqual(3);
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test("a rejected assessment review cannot silently advance an empty recap", async () => {
+	const title = "评估费用面板准确性";
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "请评估费用面板是否准确？" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "不能保证准确。费用面板只根据本地用量估算，实际账单未知。" } },
+	];
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify(recapCalls === 1
+		? { title, tasks: [{ title, status: "completed", evidence: "a1", evidenceQuote: "不能保证准确。" }] }
+		: recapCalls === 2 ? { decisions: [{ index: 0, supported: false }] } : { title, tasks: [] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.handlers.agent_settled({}, f.ctx);
+		await new Promise(resolve => setTimeout(resolve, 100));
+		expect(recapCalls).toBe(3);
+		expect(appendedData.filter(row => row.customType === "session-recap-title:result")).toHaveLength(0);
+		expect(appendedData.filter(row => row.customType === "session-recap-title:attempt")).toHaveLength(1);
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test("a rejected hypothetical restatement may retain the previous recap without inventing work", async () => {
+	const title = "示例说明";
+	const old = { id: "old", title: "已有文档", status: "completed" };
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u0", type: "message", message: { role: "user", content: "请制作文档。" } },
+		{ id: "a0", type: "message", message: { role: "assistant", content: "已有文档已交付。" } },
+		{ id: "r0", type: "custom", customType: "session-recap-title:result", data: { title, recap: "已有文档已交付", tasks: [old], revision: 1, coverageEndEntryId: "a0" } },
+		{ id: "u1", type: "message", message: { role: "user", content: "这是一个假设，请核查给定事实。" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "仅依据你提供的假设复述已给出的结论，不推断具体原因。" } },
+	];
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify(recapCalls === 1
+		? { title, tasks: [{ title: "核查给定事实", status: "completed", evidence: "a1", evidenceQuote: "仅依据你提供的假设复述已给出的结论" }] }
+		: recapCalls === 2 ? { decisions: [{ index: 0, supported: false }] } : { title, tasks: [] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.handlers.agent_settled({}, f.ctx);
+		await new Promise(resolve => setTimeout(resolve, 100));
+		expect(recapCalls).toBe(3);
+		expect(appendedData.findLast(row => row.customType === "session-recap-title:result")?.data).toMatchObject({ coverageEndEntryId: "a1", tasks: [old] });
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test("a new validation reason gets one targeted repair without losing assessment evidence", async () => {
+	const title = "评估回顾费用面板准确性";
+	const answer = "**不能保证实际账单金额完全相同。** 我核对了当前会话的用量：已记录的 18 条请求，与面板计算结果一致。";
+	const quotes = [
+		"不能保证实际账单金额完全相同。当前用量请求与面板结果一致。",
+		"不能保证实际账单金额完全相同。",
+		"我核对了当前会话的用量：已记录的 18 条请求，与面板计算结果一致。",
+	];
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "当前回顾费用面板可以保证准确吗？" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: answer } },
+	];
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify(lastRecapPrompt.includes("独立证据校验者")
+		? { decisions: [{ index: 0, supported: true, title, supportQuote: quotes[2] }] }
+		: { title, tasks: [{ title, status: "completed", evidence: "a1", evidenceQuote: quotes[Math.min(recapCalls - 1, 2)] }] }) }], stopReason: "end", usage: { input: 2, output: 1, totalTokens: 3 } });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.handlers.agent_settled({}, f.ctx);
+		await new Promise(resolve => setTimeout(resolve, 100));
+		expect(recapCalls).toBe(3);
+		expect(recapPrompts[1]).toContain("引文与对应回答不一致");
+		expect(recapPrompts[2]).toContain("独立证据校验者");
+		expect(appendedData.findLast(row => row.customType === "session-recap-title:result")?.data).toMatchObject({ coverageEndEntryId: "a1", tasks: [{ title, status: "completed" }] });
+		expect(appendedData.filter(row => row.customType === "session-recap-title:usage").map(row => row.data.kind)).toEqual(["recap", "repair", "repair"]);
+		expect(appendedData.filter(row => row.customType === "session-recap-title:attempt")).toHaveLength(0);
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test("a changed but still spliced quote gets one more bounded repair", async () => {
+	const title = "核查回顾失败原因与自动修复结果";
+	const answer = "**最近一次自动修复没有成功。** 初次结果的引用未通过校验，修复结果的完成状态也没有通过校验，所以插件没有保存新回顾。之前几次后来有新的回顾，但无法仅凭新回顾证明当时的任务都已经补齐。本次只做了核查，没有重新发送模型请求，也没有修改会话。";
+	const quotes = [
+		"最近一次自动修复没有成功。初次结果的引用未通过校验，修复结果的完成状态也没有通过校验，所以插件没有保存新回顾。本次只做了核查",
+		"**最近一次自动修复没有成功。** 初次结果的引用未通过校验，修复结果的完成状态也没有通过校验，所以插件没有保存新回顾。本次只做了核查",
+		"本次只做了核查",
+	];
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "前面回顾为什么失败，自动修复成功了吗？" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: answer } },
+	];
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: [{
+		title, status: "completed", evidence: "a1", evidenceQuote: quotes[Math.min(recapCalls - 1, 2)],
+	}] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.handlers.agent_settled({}, f.ctx);
+		await new Promise(resolve => setTimeout(resolve, 100));
+		expect(recapCalls).toBe(3);
+		expect(recapPrompts[2]).toContain("不能跳过中间内容拼接");
+		expect(appendedData.findLast(row => row.customType === "session-recap-title:result")?.data).toMatchObject({ coverageEndEntryId: "a1", tasks: [{ title, status: "completed" }] });
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test("a second repair preserves the old identity when the first repair misuses it", async () => {
+	const title = "回顾机制与使用说明";
+	const old = { id: "task-h1234567890abcdef", title: "制作离线说明文档", status: "completed" };
+	const investigation = "核查回顾失败原因与自动修复结果";
+	const answer = "**最近一次自动修复没有成功。** 初次结果的引用未通过校验，修复结果的完成状态也没有通过校验，所以插件没有保存新回顾。本次只做了核查，没有重新发送模型请求，也没有修改会话。";
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u0", type: "message", message: { role: "user", content: "请制作离线说明文档。" } },
+		{ id: "a0", type: "message", message: { role: "assistant", content: "离线说明文档已交付。" } },
+		{ id: "r0", type: "custom", customType: "session-recap-title:result", data: { title, recap: "说明文档已交付", tasks: [old], revision: 1, coverageEndEntryId: "a0" } },
+		{ id: "u1", type: "message", message: { role: "user", content: "前面回顾为什么失败，自动修复成功了吗？" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: answer } },
+	];
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: [{
+		...(recapCalls === 2 ? { id: old.id } : {}), title: investigation, status: "completed", evidence: "a1",
+		evidenceQuote: recapCalls === 1 ? "回顾因为不明错误而失败，自动修复也失败。" : "**最近一次自动修复没有成功。** 初次结果的引用未通过校验，修复结果的完成状态也没有通过校验，所以插件没有保存新回顾。",
+	}] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.handlers.agent_settled({}, f.ctx);
+		await new Promise(resolve => setTimeout(resolve, 100));
+		expect(recapCalls).toBe(3);
+		expect(recapPrompts[2]).toContain("不同对象或不同阶段是独立交付");
+		const saved = appendedData.findLast(row => row.customType === "session-recap-title:result")?.data;
+		expect(saved).toMatchObject({ coverageEndEntryId: "a1", tasks: [old, { title: investigation, status: "completed" }] });
+		expect(saved.tasks[1].id).not.toBe(old.id);
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test("markdown normalization retains a completed investigation with a negative finding", async () => {
+	const title = "核查回顾失败原因与自动修复结果";
+	const answer = "**最近一次自动修复没有成功。** 初次结果的引用未通过校验，修复结果的完成状态也没有通过校验，所以插件没有保存新回顾。之前几次后来有新的回顾，但无法仅凭新回顾证明当时的任务都已经补齐。本次只做了核查，没有重新发送模型请求，也没有修改会话。";
+	const firstQuote = "最近一次自动修复没有成功。初次结果的引用未通过校验，修复结果的完成状态也没有通过校验，所以插件没有保存新回顾。";
+	const correctedQuote = "**最近一次自动修复没有成功。** 初次结果的引用未通过校验，修复结果的完成状态也没有通过校验，所以插件没有保存新回顾。";
+	currentSessionName = title;
+	useFixtureQuotes = false;
+	entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "前面回顾为什么失败，自动修复成功了吗？" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: answer } },
+	];
+	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({ title, tasks: [
+		{ title, status: "completed", evidence: "a1", evidenceQuote: lastRecapPrompt.includes("<invalid-output>") ? correctedQuote : firstQuote },
+	] }) }], stopReason: "end" });
+	const f = boot();
+	try {
+		await f.handlers.session_start({}, f.ctx);
+		await f.handlers.agent_settled({}, f.ctx);
+		await new Promise(resolve => setTimeout(resolve, 60));
+		expect(recapCalls).toBe(1);
+		expect(appendedData.findLast(row => row.customType === "session-recap-title:result")?.data).toMatchObject({ coverageEndEntryId: "a1", tasks: [{ title, status: "completed" }] });
+		expect(appendedData.filter(row => row.customType === "session-recap-title:attempt")).toHaveLength(0);
+	} finally { await f.handlers.session_shutdown({}, f.ctx); }
+});
+
+test.each([
 	{ label: "same-clause completion context supports a short quote", answer: "三项均完成：正式页面验收及结果核对；临时资源已清理，没有修改生产环境。", quote: "正式页面验收及结果核对", valid: true },
 	{ label: "a different clause cannot supply completion", answer: "预览页面验收已完成；正式页面验收尚未完成，目前只能等待正式环境。", quote: "正式页面验收", valid: false },
 	{ label: "nearby success of another stage is not completion", answer: "预览验收已通过，正式页面验收仍在排队中，目前只能等待正式环境。", quote: "正式页面验收", valid: false },
@@ -2718,7 +3161,7 @@ test.each([
 			: "示例消息残留修复已经交付，重试、去重与恢复的验证全部通过，未修改任何现有历史数据。" } },
 	];
 	recapSimpleImpl = async () => ({ content: [{ type: "text", text: JSON.stringify({
-		title, titleEvidence: cite, tasks: switches ? [] : [{ ...task, evidence: "a-final" }],
+		title, titleEvidence: cite, tasks: switches ? [{ title: "示例导出格式检查", status: "completed", evidence: "a-final" }] : [{ ...task, evidence: "a-final" }],
 	}) }], stopReason: "end" });
 	const f = boot();
 	try {
@@ -2726,7 +3169,7 @@ test.each([
 		await f.commands.recap("", f.ctx);
 		const persisted = appendedData.filter(item => item.customType === "session-recap-title:result").at(-1)?.data;
 		expect(structuredClone(persisted)).toMatchObject({
-			title: allow ? title : oldTitle, coverageEndEntryId: "a-final", tasks: switches ? [diagnosis] : [diagnosis, { ...task, id: expect.stringMatching(/^task-h[0-9a-f]{16}$/) }],
+			title: allow ? title : oldTitle, coverageEndEntryId: "a-final", tasks: switches ? [diagnosis, { title: "示例导出格式检查", status: "completed", id: expect.stringMatching(/^task-h[0-9a-f]{16}$/) }] : [diagnosis, { ...task, id: expect.stringMatching(/^task-h[0-9a-f]{16}$/) }],
 		});
 		expect(currentSessionName).toBe(manual ? "用户亲自设定的标题" : allow ? title : oldTitle);
 		if (allow) expect(lastRecapPrompt).toContain(request);
