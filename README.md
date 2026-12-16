@@ -2,79 +2,58 @@
 
 Pi extension for cumulative session recaps and searchable session titles.
 
-The npm package and plugin identity are `pi-session-recap-title`. To preserve
-existing JSONL and local configuration, the runtime keeps the
-`session-recap-title:` custom-entry protocol and `session-recap-title/`
-configuration directory. The package is loaded by Pi and integrates with Pi-Web
-Reader through the `session-recap-title:result` and related custom session
-entries. It uses the active Pi model by default and does not include provider
-credentials.
+The package owns title generation, recap generation, incremental coverage, task-flow editing, and the `session-recap-title:*` JSONL entries. It uses the active Pi model by default and never stores provider credentials.
 
-## Session titles
+## Installation and configuration
 
-The first completed turn provides a short title centered on the user's concrete
-goal and recognizable terms. Recap retains a title that still identifies the
-main goal. An automatic title can change when the user changes that goal or
-when the current title points to a side discussion or describes the goal
-poorly. A change must cite an effective user request backed by a visible final
-answer. If a later turn only says to continue, its final answer supports the
-request it continues. Manual session names and explicitly edited Recap headings
-are protected separately.
+The package requires Pi Agent Core 1.7 or later, `@earendil-works/pi-ai`, and `@earendil-works/pi-coding-agent`.
 
-## Task flow and coverage
+Configuration is stored in the host Agent data directory under `session-recap-title/`. The supported model settings are the package model mode, provider/model selection, `thinkingLevel`, and `responseSpeed`. The package also emits `pi-web:response-speed-tier:v1` for host-controlled service-tier selection.
 
-A feasibility question or proposed plan does not start the work it describes.
-When the user explicitly requests an independent assessment and receives it,
-Recap records that assessment as completed, without marking the proposed work
-as started. Task changes cite a final visible answer that supports the scope
-and status. New pending work must be grounded in a user request. A production
-release is tracked when explicitly requested or already part of an unresolved
-release task; candidate acceptance alone does not imply a production switch.
+The command-line flags are:
 
-Each update reads new turns on the current branch and a bounded selection of
-covered evidence about the main goal and unresolved tasks. Covered evidence
-can correct an automatic title or close an existing task by stable ID. It
-cannot create or reopen tasks or move the coverage boundary. The extension
-appends Recap entries during normal updates; it does not rewrite historical
-messages or run a migration. With no new delta, `/recap` opens the saved
-Recap instead of regenerating it.
+- `--recap-disable` disables automatic recaps.
+- `--recap-model <provider/model>` selects the recap model.
+- `--recap-fallback-model <provider/model>` enables one fallback call when the primary request cannot complete.
 
-## Editing a Recap
+The commands are:
 
-`/recap-view` and the editor opened by `/recap` show an identity marker at the
-end of each existing task. Keep that marker with the task when editing its
-name, status, or position; delete the whole line to remove a task. Add a new
-row without a marker. If one edit both deletes existing tasks and adds unmarked
-rows, a confirmation explains the identity change before saving. Markers are
-only used in the editor; saved Recaps and Reader displays keep their existing
-format. Cancelled, malformed, duplicate, or unknown markers do not overwrite
-saved tasks.
+- `/recap` generates or updates the cumulative recap. With no new conversation delta it opens the saved recap editor.
+- `/recap-view` opens the saved recap editor.
 
-Model updates use stable IDs first, matching titles next and explicit weak
-position IDs last. A weak position alone cannot reliably distinguish a rename
-from a new task. Evidence quotes must match a continuous answer span; bold-formatting
-differences are resolved only when they identify one unique original span. Completed
-checks are tied to the requested subject and final answer, not to the success of
-the underlying operation. When an assessment's completion is ambiguous, one
-of the bounded repair calls may independently review the same request and answer;
-any supporting quote must be exact, and a narrower title cannot add an operation.
-Malformed results and unsupported evidence references get bounded, reason-aware
-repair, while pending tasks are stored cleanly in `pendingTasks`
-and `taskOrder` and cross-turn disputed task IDs (`unresolvedTaskIds` and
-`disputedTaskIds`) render as uncertain until verified. Only validated results
-advance coverage, and evidence references are not stored in the display
-format. Legacy saved entries remain readable.
+## Recap contract
 
-## Requirements
+Each normal recap request makes one model call. The model returns a JSON object with an optional `title` and a `tasks` array. Each task has a non-empty `title`, one of `active`, `completed`, `paused`, `blocked`, or `pending`, and an optional unique `id` no longer than 80 characters. The package checks only this structure and leaves task meaning to the model.
 
-- Pi Agent Core 1.7-compatible runtime
-- `@earendil-works/pi-ai`
-- `@earendil-works/pi-coding-agent`
-- A configured provider/model in the host Pi environment
+The saved result uses one `tasks` array for every status. The display uses `○` for the title, `◐` for active tasks, `✓` for completed tasks, `○` for paused tasks, `✗` for blocked tasks, and `⋯` for pending tasks. Stable task IDs use the `task-h` prefix; saved numeric IDs remain readable.
 
-Configuration is stored in the host Agent data directory under
-`session-recap-title/`. The Reader owns display and contract adaptation; the
-extension owns recap generation, title generation, and its persisted entries.
+A valid empty task array advances the coverage boundary without replacing the saved display. A failed request or malformed response is fail-soft: it leaves the saved recap and coverage boundary unchanged, and a later conversation delta can try again. An explicitly configured fallback is used at most once and only for an unavailable or failed primary request; malformed model output ends the current update without another model call.
+
+Coverage advances through contiguous conversation windows. Covered evidence is selected only to bound model context, while the current delta owns the coverage boundary. Titles are normalized to a short searchable form: Chinese-oriented titles use 4–24 display units, space-separated titles use 2–12 words, and one ASCII colon becomes a full-width `：`.
+
+## Titles and editing
+
+The first completed effective user turn supplies the first automatic title. Tool calls, tool results, thinking blocks, aborted answers, and pure continuation prompts do not become title material. Later recap updates may keep the title or follow a changed main goal. A manual session name, `session-recap-title:manual-title`, or a title edited in `/recap-view` protects that title from automatic replacement.
+
+The recap editor places an identity marker after each saved task. Keep the marker when renaming or moving a task. Remove a marked line to delete it and add an unmarked line to create a task; mixed deletion and insertion asks for confirmation. Saved results and Reader displays contain the task flow without editor markers.
+
+## Host integration
+
+The package keeps these custom entry names and host events stable:
+
+- `session-recap-title:result`
+- `session-recap-title:title`
+- `session-recap-title:manual-title`
+- `session-recap-title:anchor`
+- `session-recap-title:attempt`
+- `session-recap-title:usage`
+- `session-recap-title:archive-guard:v1`
+- `pi-web:archive-barrier:v1`
+- `pi-web:archive-barrier-update:v1`
+
+Archive preparation covers the parent, side, and owned-child session family while allowing an independent fork. Active requests are cancelled on lifecycle changes, and usage entries record separate `recap` and `title` calls.
+
+Reader consumes the structured result through its recap adapter. Historical JSONL entries remain readable without rewriting session files.
 
 ## License
 

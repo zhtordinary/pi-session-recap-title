@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.0.0
+
+- Rebuilt recap generation around one model call and deterministic structural validation.
+- Unified persisted task flow into one five-state `tasks` array and kept historical JSONL readers compatible.
+- Made malformed responses and provider failures fail-soft without advancing coverage or creating cross-turn review debt.
+- Preserved title lifecycle, incremental windows, editor identity markers, archive barriers, usage records, and host configuration contracts.
+
 ## 1.0.13
 
 - Resolve uniquely matching continuous evidence and missing assistant references without accepting rewritten, ambiguous, numeric or code-block quotes; bind reviewer approvals to the reviewer's exact supporting text.
