@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.13
+
+- Resolve uniquely matching continuous evidence when only bold formatting or Chinese punctuation-adjacent spacing differs, without accepting rewritten, ambiguous, numeric or code-block quotes.
+- Bind completed checks to the requested subject and the same final answer, distinguishing failed findings from unfinished investigations or separate implementation.
+- Use a bounded independent evidence review for ambiguous new assessments; require exact supporting text and restrict any corrected title to a narrower, non-operational scope.
+- Retain both completed checks and explicitly requested remaining work instead of silently omitting either.
+- Permit one additional bounded repair for a changed invalid quote or a newly exposed quote, completion, task-identity or assessment/pending coverage problem; preserve disputed identities and record each request's usage.
+- Recognize explicit requests to explain remaining work and match repeated same-subject pending evidence without treating a section heading as a task.
+- Avoid interpreting “保证实际” as “证实” completion evidence.
+
 ## 1.0.12
 
 - Accept a direct character-count result as completion for its named item, including `uvwxyz：6 个字符` and `uvwxyz 共 6 个字符`, while retaining separately requested pending items even when the request quote names only the counting action; reject unrequested, hypothetical, negated, or different-subject counts.
