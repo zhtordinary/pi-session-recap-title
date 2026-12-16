@@ -52,14 +52,8 @@ saved tasks.
 
 Model updates use stable IDs first, matching titles next and explicit weak
 position IDs last. A weak position alone cannot reliably distinguish a rename
-from a new task. Evidence quotes must match a continuous answer span; bold-formatting
-differences are resolved only when they identify one unique original span. Completed
-checks are tied to the requested subject and final answer, not to the success of
-the underlying operation. When an assessment's completion is ambiguous, one
-of the bounded repair calls may independently review the same request and answer;
-any supporting quote must be exact, and a narrower title cannot add an operation.
-Malformed results and unsupported evidence references get bounded, reason-aware
-repair, while pending tasks are stored cleanly in `pendingTasks`
+from a new task. Malformed results and unsupported evidence references get a
+bounded repair pass, while pending tasks are stored cleanly in `pendingTasks`
 and `taskOrder` and cross-turn disputed task IDs (`unresolvedTaskIds` and
 `disputedTaskIds`) render as uncertain until verified. Only validated results
 advance coverage, and evidence references are not stored in the display
