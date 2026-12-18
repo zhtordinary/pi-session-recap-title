@@ -1605,6 +1605,7 @@ export function isSessionArchivePending(ctx: ExtensionContext): boolean {
 		} catch { return true; }
 	}
 	try {
+		// SAFETY: node:sqlite is loaded only from Node's built-in module set and the database is opened read-only below.
 		const sqlite = process.getBuiltinModule?.("node:sqlite") as typeof import("node:sqlite") | undefined;
 		if (!sqlite) return true;
 		const db = new sqlite.DatabaseSync(database, { readOnly: true });
