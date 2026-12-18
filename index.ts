@@ -94,7 +94,7 @@ type RecapModelConfig = {
 	maxRetries: number;
 };
 type RecapUsageKind = "recap" | "title";
-type RecapResponse = { provider?: string; model?: string; responseModel?: string; usage?: unknown };
+type RecapResponse = { provider?: string; model?: string; responseModel?: string; usage?: unknown; response_service_tier?: string };
 type PersistRecapUsage = (kind: RecapUsageKind, model: Model, response: RecapResponse) => void;
 
 const RECAP_THINKING_LEVELS: readonly RecapThinkingLevel[] = ["auto", "off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -1123,9 +1123,25 @@ function normalizeUsage(value: unknown): RecapUsage | undefined {
 	return Object.keys(usage).length > 0 ? usage : undefined;
 }
 
+const TERMINAL_RESPONSE_EVENTS = new Set(["response.done", "response.completed", "response.incomplete", "response.failed"]);
+
+function responseServiceTierFromProviderEvent(data: unknown, model: Model): string | undefined {
+	if (model.api !== "openai-responses" && model.api !== "openai-codex-responses") return undefined;
+	if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
+	const event = data as { type?: unknown; response?: unknown };
+	if (typeof event.type !== "string" || !TERMINAL_RESPONSE_EVENTS.has(event.type)) return undefined;
+	if (!event.response || typeof event.response !== "object" || Array.isArray(event.response)) return undefined;
+	const tier = (event.response as { service_tier?: unknown }).service_tier;
+	if (typeof tier !== "string" || !tier.trim()) return undefined;
+	return tier.trim().toLowerCase();
+}
+
 function persistRecapUsage(pi: ExtensionAPI, kind: RecapUsageKind, model: Model, response: RecapResponse): void {
 	const usage = normalizeUsage(response.usage);
 	if (!usage) return;
+	const responseServiceTier = typeof response.response_service_tier === "string" && response.response_service_tier.trim()
+		? response.response_service_tier.trim().toLowerCase()
+		: undefined;
 	try {
 		pi.appendEntry(RECAP_USAGE_ENTRY, {
 			version: 1,
@@ -1134,6 +1150,7 @@ function persistRecapUsage(pi: ExtensionAPI, kind: RecapUsageKind, model: Model,
 			model: typeof (response.model ?? response.responseModel) === "string" && (response.model ?? response.responseModel)?.trim()
 				? (response.model ?? response.responseModel)!.trim()
 				: model.id,
+			...(responseServiceTier ? { response_service_tier: responseServiceTier } : {}),
 			usageEvent: { version: 1, id: randomUUID(), relation: "origin" },
 			usage,
 		});
@@ -1307,6 +1324,7 @@ async function generateRecapAndTitle(
 		const deadline = operationDeadline(signal);
 		const auth = await awaitWithSignal(ctx.modelRegistry.getApiKeyAndHeaders(model), deadline);
 		if (!auth?.ok) throw new Error(`No API credentials are available for Recap model ${recapModelLabel(model)}`);
+		let responseServiceTier: string | undefined;
 		const response = await completeSimple(
 			model,
 			{
@@ -1323,9 +1341,13 @@ async function generateRecapAndTitle(
 				reasoning,
 				maxRetries: selection.maxRetries,
 				onPayload: responseSpeedPayload(pi, selection),
+				onProviderStreamEvent: (data, eventModel) => {
+					const tier = responseServiceTierFromProviderEvent(data, eventModel);
+					if (tier) responseServiceTier = tier;
+				},
 			},
 		);
-		persistUsage("recap", model, response);
+		persistUsage("recap", model, { ...response, ...(responseServiceTier ? { response_service_tier: responseServiceTier } : {}) });
 		if (response.stopReason === "error" || response.stopReason === "aborted") {
 			throw new Error(response.errorMessage ?? `Recap model stopped with ${response.stopReason}`);
 		}
@@ -1481,6 +1503,7 @@ async function generateTitleFromConversation(
 	const auth = await awaitWithSignal(ctx.modelRegistry.getApiKeyAndHeaders(model), deadline);
 	if (!auth?.ok) throw new Error(`No API credentials are available for Recap model ${recapModelLabel(model)}`);
 
+	let responseServiceTier: string | undefined;
 	const response = await completeSimple(
 		model,
 		{
@@ -1511,9 +1534,13 @@ async function generateTitleFromConversation(
 			signal: deadline,
 			cacheRetention: "none",
 			reasoning, maxRetries: selection.maxRetries, onPayload: responseSpeedPayload(pi, selection),
+			onProviderStreamEvent: (data, eventModel) => {
+				const tier = responseServiceTierFromProviderEvent(data, eventModel);
+				if (tier) responseServiceTier = tier;
+			},
 		},
 	);
-	persistUsage("title", model, response);
+	persistUsage("title", model, { ...response, ...(responseServiceTier ? { response_service_tier: responseServiceTier } : {}) });
 
 	const text = response.content
 		.filter((c): c is { type: "text"; text: string } => c.type === "text")

@@ -17,7 +17,11 @@ const setThinkingLevel = (thinkingLevel: "auto" | "low") => fs.writeFileSync(`${
 setThinkingLevel("low");
 
 type CallKind = "title" | "recap";
-let completeSimpleImpl: (signal?: AbortSignal, kind?: CallKind) => Promise<unknown>;
+type CompletionOptions = {
+  signal?: AbortSignal;
+  onProviderStreamEvent?: (data: unknown, model: unknown) => void | Promise<void>;
+};
+let completeSimpleImpl: (signal?: AbortSignal, kind?: CallKind, options?: CompletionOptions) => Promise<unknown>;
 let lastPrompt = "";
 let lastRecapPrompt = "";
 let titleCalls = 0;
@@ -25,18 +29,18 @@ let recapCalls = 0;
 let currentSessionName: string | undefined;
 let widgetLines: string[] | undefined;
 let fallbackSpec: string | undefined;
-let recapSimpleImpl: () => Promise<unknown> = async () => ({
+let recapSimpleImpl: (options?: CompletionOptions) => Promise<unknown> = async () => ({
   content: [{ type: "text", text: JSON.stringify({ title: "测试任务流转", tasks: [{ title: "测试任务", status: "active" }] }) }],
   stopReason: "end",
 });
 
 mock.module("@earendil-works/pi-ai/compat", () => ({
-  completeSimple: (_model: unknown, opts: { messages?: Array<{ content?: Array<{ text?: string }> }> }, options?: { reasoning?: string; cacheRetention?: string; sessionId?: string; signal?: AbortSignal }) => {
+  completeSimple: (_model: unknown, opts: { messages?: Array<{ content?: Array<{ text?: string }> }> }, options?: CompletionOptions) => {
     const prompt = opts?.messages?.[0]?.content?.[0]?.text ?? "";
     const kind: CallKind = prompt.includes("<conversation-delta>") ? "recap" : "title";
     if (kind === "title") { titleCalls++; lastPrompt = prompt; }
     else { recapCalls++; lastRecapPrompt = prompt; }
-    return kind === "recap" ? recapSimpleImpl() : completeSimpleImpl(options?.signal, kind);
+    return kind === "recap" ? recapSimpleImpl(options) : completeSimpleImpl(options?.signal, kind, options);
   },
   getModel: () => undefined,
   getApiProvider: () => undefined,
@@ -61,7 +65,7 @@ let authImpl: () => Promise<unknown> = async () => ({ ok: true, apiKey: "k", hea
 let entries: Array<Record<string, unknown>> = [];
 const sessionNames: string[] = [];
 const appendedData: Array<{ customType: string; data?: any }> = [];
-const TEST_MODEL = { provider: "fixture-primary", id: "fixture-recap", reasoning: true, thinkingLevelMap: { xhigh: "xhigh", max: "max" }, contextWindow: 128000, maxTokens: 8192 };
+const TEST_MODEL = { provider: "fixture-primary", id: "fixture-recap", api: "openai-responses", reasoning: true, thinkingLevelMap: { xhigh: "xhigh", max: "max" }, contextWindow: 128000, maxTokens: 8192 };
 const FALLBACK_MODEL = { ...TEST_MODEL, provider: "fixture-fallback", id: "fixture-recap-fallback" };
 
 function boot() {
@@ -266,4 +270,38 @@ test("first-title source excludes pure continuation prompts", () => {
     { id: "u1", type: "message", message: { role: "user", content: "继续" } },
     { id: "a1", type: "message", message: { role: "assistant", content: "继续回答" } },
   ] as any)).toBeUndefined();
+});
+
+test("persists the terminal provider response service tier", async () => {
+  entries = [
+    { id: "u1", type: "message", message: { role: "user", content: "记录真实响应档位" } },
+    { id: "a1", type: "message", message: { role: "assistant", content: "响应档位已经记录，并确认当前结果可以正常保存和继续使用，同时保留完整的执行信息供下一轮回顾使用。" } },
+  ];
+  recapSimpleImpl = async (options) => {
+    options?.onProviderStreamEvent?.({ type: "response.done", response: { service_tier: "PRIORITY" } }, TEST_MODEL);
+    return { content: [{ type: "text", text: validRecap() }], usage: { input: 10, output: 4 }, stopReason: "end" };
+  };
+  const { handlers, commands, ctx } = boot();
+  await handlers.session_start({}, ctx);
+  await commands.recap("", ctx);
+  const saved = appendedData.findLast((entry) => entry.customType === "session-recap-title:usage")?.data;
+  expect(saved.response_service_tier).toBe("priority");
+  await handlers.session_shutdown({}, ctx);
+});
+
+test("does not infer a response service tier from requests or non-terminal events", async () => {
+  entries = [
+    { id: "u1", type: "message", message: { role: "user", content: "不要伪造档位" } },
+    { id: "a1", type: "message", message: { role: "assistant", content: "响应档位缺失时保持普通计价，并确认当前结果可以正常保存和继续使用，同时保留完整的执行信息供下一轮回顾使用。" } },
+  ];
+  recapSimpleImpl = async (options) => {
+    options?.onProviderStreamEvent?.({ type: "response.output_text.delta", response: { service_tier: "FAST" } }, TEST_MODEL);
+    return { content: [{ type: "text", text: validRecap() }], usage: { input: 8, output: 2 }, stopReason: "end" };
+  };
+  const { handlers, commands, ctx } = boot();
+  await handlers.session_start({}, ctx);
+  await commands.recap("", ctx);
+  const saved = appendedData.findLast((entry) => entry.customType === "session-recap-title:usage")?.data;
+  expect(saved.response_service_tier).toBeUndefined();
+  await handlers.session_shutdown({}, ctx);
 });
