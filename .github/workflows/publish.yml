@@ -39,4 +39,4 @@ jobs:
             assert.deepEqual(files, ["CHANGELOG.md", "LICENSE", "README.md", "index.ts", "lib/question-threshold.ts", "package.json"]);
           '
       - name: Publish through npm Trusted Publishing
-        run: npm publish --access public
+        run: npm publish --provenance --access public
