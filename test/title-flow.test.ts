@@ -294,6 +294,33 @@ test("legacy title without provenance remains eligible for recap replacement", a
   await handlers.session_shutdown({}, ctx);
 });
 
+test("saved recap syncs an unprovenance title when /recap has no new content", async () => {
+  currentSessionName = "历史标题";
+  entries = [
+    { id: "u1", type: "message", message: { role: "user", content: "一个任务" } },
+    { id: "a1", type: "message", message: { role: "assistant", content: "任务回答已经完成，并确认当前结果可以正常保存和继续使用，同时保留完整的执行信息供下一轮回顾使用。" } },
+    {
+      id: "recap-1",
+      type: "custom",
+      customType: "session-recap-title:result",
+      data: {
+        recap: "○ 测试任务流转\n└─ 1.完成测试任务 ✓",
+        title: "测试任务流转",
+        tasks: [{ id: "task-1", title: "完成测试任务", status: "completed" }],
+        stateKey: "saved-state",
+        coverageEndEntryId: "a1",
+        revision: 1,
+      },
+    },
+  ];
+  const { handlers, commands, ctx } = boot();
+  await handlers.session_start({}, ctx);
+  await commands.recap("", ctx);
+  expect(sessionNames).toEqual(["测试任务流转"]);
+  expect(appendedData.some((entry) => entry.customType === "pi-web:session-title-source" && entry.data.source === "recap-auto" && entry.data.title === "测试任务流转")).toBe(true);
+  await handlers.session_shutdown({}, ctx);
+});
+
 test("first-title source excludes pure continuation prompts", () => {
   expect(buildFirstAnswerTitleSource([
     { id: "u1", type: "message", message: { role: "user", content: "继续" } },

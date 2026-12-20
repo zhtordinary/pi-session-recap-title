@@ -1796,6 +1796,12 @@ export default function (pi: ExtensionAPI) {
 	};
 	const modelOverride = (): string | undefined => flagValue("recap-model");
 	const modelFallback = (): string | undefined => flagValue("recap-fallback-model");
+	const applyRecapAutoTitle = (title: string | undefined) => {
+		if (!title || !canApplyAutoTitle() || getCurrentSessionName() === title) return;
+		pi.setSessionName(title);
+		pi.appendEntry(TITLE_SOURCE_ENTRY, { version: 1, source: "recap-auto", title });
+		autoTitleValue = title;
+	};
 	const applyEditedTitle = (title: string, previousTitle?: string) => {
 		const changed = title !== previousTitle;
 		if (changed) {
@@ -1803,11 +1809,11 @@ export default function (pi: ExtensionAPI) {
 			pi.appendEntry(TITLE_SOURCE_ENTRY, { version: 1, source: "manual", title });
 			manualRecapTitleValue = title;
 			manualTitleOverride = true;
-		}
-		if (changed || (!manualTitleOverride && canApplyAutoTitle() && getCurrentSessionName() !== title)) {
 			pi.setSessionName(title);
 			autoTitleValue = title;
+			return;
 		}
+		applyRecapAutoTitle(title);
 	};
 
 	const appendSavedRecap = (ctx: ExtensionContext, result: RecapResult, base?: RecapResult, replaceTasks = false): RecapResult => {
@@ -2221,10 +2227,7 @@ const clearRetryTimer = () => {
 			clearRetryTimer();
 			// /recap-view owns a manually edited heading; manual session names are protected separately.
 			if (generatedRecap?.title && canApplyAutoTitle() && sessionFileIsUnchanged(ctx, startAnchor.sessionFile)) {
-				if (getCurrentSessionName() !== generatedRecap.title) {
-					pi.setSessionName(generatedRecap.title);
-					pi.appendEntry(TITLE_SOURCE_ENTRY, { version: 1, source: "recap-auto", title: generatedRecap.title });
-				}
+				applyRecapAutoTitle(generatedRecap.title);
 				autoTitleValue = generatedRecap.title;
 			}
 			if (!generatedRecap?.recap) {
@@ -2464,6 +2467,9 @@ const clearRetryTimer = () => {
 			await safeUi(() => ctx.ui.notify("当前会话内容已变化，未打开回顾编辑", "info"));
 			return;
 		}
+		// A saved recap can be reopened without new transcript content. Keep its
+		// automated title synchronized even when the editor is submitted unchanged.
+		applyRecapAutoTitle(saved.title);
 		const request = beginRequest("edit");
 		if (!request) {
 			await safeUi(() => ctx.ui.notify("已有回顾请求正在生成，请等待它完成", "info"));
