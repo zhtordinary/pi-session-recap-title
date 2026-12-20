@@ -200,6 +200,7 @@ const RECAP_USAGE_ENTRY = "session-recap-title:usage";
 // reset the "already titled" fact (memory alone lives shorter than the session).
 const TITLE_ENTRY = "session-recap-title:title";
 const MANUAL_TITLE_ENTRY = "session-recap-title:manual-title";
+const TITLE_SOURCE_ENTRY = "pi-web:session-title-source";
 const MIN_TITLE_WORDS = 2;
 const MAX_TITLE_WORDS = 12;
 const MIN_TITLE_UNITS = 4;
@@ -1395,6 +1396,17 @@ function readLatestManualTitle(ctx: ExtensionContext): string | undefined {
 	return undefined;
 }
 
+function readLatestTitleSource(ctx: ExtensionContext): { source: string; title: string } | undefined {
+	for (const entry of [...(ctx.sessionManager.getBranch() as Entry[])].reverse()) {
+		if (entry.type !== "custom" || entry.customType !== TITLE_SOURCE_ENTRY) continue;
+		const data = entry.data as { source?: unknown; title?: unknown } | undefined;
+		if (typeof data?.source === "string" && data.source.trim() && typeof data.title === "string" && data.title.trim()) {
+			return { source: data.source.trim(), title: data.title.trim() };
+		}
+	}
+	return undefined;
+}
+
 function readLatestSavedRecap(ctx: ExtensionContext): RecapResult | undefined {
 	let latestCoverageMarker: RecapResult | undefined;
 	for (const entry of [...(ctx.sessionManager.getBranch() as Entry[])].reverse()) {
@@ -1734,9 +1746,8 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 	const canApplyAutoTitle = (): boolean => {
-		const current = getCurrentSessionName();
 		if (manualTitleOverride) return false;
-		if (current && (!autoTitleValue || current !== autoTitleValue)) {
+		if (archiveContext && readLatestTitleSource(archiveContext)?.source === "manual") {
 			manualTitleOverride = true;
 			return false;
 		}
@@ -1789,6 +1800,7 @@ export default function (pi: ExtensionAPI) {
 		const changed = title !== previousTitle;
 		if (changed) {
 			pi.appendEntry(MANUAL_TITLE_ENTRY, { title });
+			pi.appendEntry(TITLE_SOURCE_ENTRY, { version: 1, source: "manual", title });
 			manualRecapTitleValue = title;
 			manualTitleOverride = true;
 		}
@@ -2075,6 +2087,7 @@ const clearRetryTimer = () => {
 			if (!sessionFileIsUnchanged(ctx, anchor.sessionFile)) return;
 			if (!canApplyAutoTitle()) return;
 			pi.setSessionName(title);
+			pi.appendEntry(TITLE_SOURCE_ENTRY, { version: 1, source: "recap-auto", title });
 			autoTitleValue = title;
 			// Persist the titled fact before marking done in memory: after a page
 			// refresh the session must not re-derive and overwrite its title from
@@ -2208,7 +2221,10 @@ const clearRetryTimer = () => {
 			clearRetryTimer();
 			// /recap-view owns a manually edited heading; manual session names are protected separately.
 			if (generatedRecap?.title && canApplyAutoTitle() && sessionFileIsUnchanged(ctx, startAnchor.sessionFile)) {
-				if (getCurrentSessionName() !== generatedRecap.title) pi.setSessionName(generatedRecap.title);
+				if (getCurrentSessionName() !== generatedRecap.title) {
+					pi.setSessionName(generatedRecap.title);
+					pi.appendEntry(TITLE_SOURCE_ENTRY, { version: 1, source: "recap-auto", title: generatedRecap.title });
+				}
 				autoTitleValue = generatedRecap.title;
 			}
 			if (!generatedRecap?.recap) {
@@ -2400,6 +2416,7 @@ const clearRetryTimer = () => {
 		// silently reset a persisted first title or a cumulative Recap title.
 		const saved = readLatestSavedRecap(ctx);
 		const persistedTitle = readLatestTitle(ctx);
+		const titleSource = readLatestTitleSource(ctx);
 		manualRecapTitleValue = readLatestManualTitle(ctx);
 		firstTitleDone = Boolean(persistedTitle || saved?.title);
 		firstTitleFailures = 0;
@@ -2409,10 +2426,8 @@ const clearRetryTimer = () => {
 		activeSessionKey = getSessionKey(ctx);
 		lastDraftedStateKey = undefined;
 		lastDraftedStateKey = saved?.stateKey;
-		const currentName = getCurrentSessionName();
-		const knownAutoTitles = new Set([persistedTitle, saved?.title].filter((title): title is string => Boolean(title)));
 		autoTitleValue = saved?.title ?? persistedTitle;
-		manualTitleOverride = Boolean(manualRecapTitleValue) || Boolean(currentName && !knownAutoTitles.has(currentName));
+		manualTitleOverride = Boolean(manualRecapTitleValue) || titleSource?.source === "manual";
 		if (saved?.recap) setRecapWidget(ctx, saved.recap, saved.title, saved.tasks);
 		else if (ctx.hasUI) void safeUi(() => ctx.ui.setWidget(WIDGET_KEY, undefined));
 

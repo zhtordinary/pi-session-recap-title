@@ -33,7 +33,7 @@ Coverage advances through contiguous conversation windows. Covered evidence is s
 
 ## Titles and editing
 
-The first completed effective user turn supplies the first automatic title. Tool calls, tool results, thinking blocks, aborted answers, and pure continuation prompts do not become title material. Later recap updates may keep the title or follow a changed main goal. A manual session name, `session-recap-title:manual-title`, or a title edited in `/recap-view` protects that title from automatic replacement.
+The first completed effective user turn supplies the first automatic title. Tool calls, tool results, thinking blocks, aborted answers, and pure continuation prompts do not become title material. Later recap updates may keep the title or follow a changed main goal. A manual session name, `session-recap-title:manual-title`, or a title edited in `/recap-view` protects that title from automatic replacement. Reader writes `pi-web:session-title-source` entries for explicit manual names and Reader/subagent-generated names; legacy names without a source marker remain eligible for recap replacement because their origin cannot be proven.
 
 The recap editor places an identity marker after each saved task. Keep the marker when renaming or moving a task. Remove a marked line to delete it and add an unmarked line to create a task; mixed deletion and insertion asks for confirmation. Saved results and Reader displays contain the task flow without editor markers.
 
@@ -44,6 +44,7 @@ The package keeps these custom entry names and host events stable:
 - `session-recap-title:result`
 - `session-recap-title:title`
 - `session-recap-title:manual-title`
+- `pi-web:session-title-source`
 - `session-recap-title:anchor`
 - `session-recap-title:attempt`
 - `session-recap-title:usage`

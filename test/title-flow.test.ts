@@ -253,6 +253,7 @@ test("first title uses the first visible answer and recap remains a separate sin
 test("manual session names suppress automatic titles", async () => {
   currentSessionName = "用户标题";
   entries = [
+    { id: "title-source", type: "custom", customType: "pi-web:session-title-source", data: { version: 1, source: "manual", title: "用户标题" } },
     { id: "u1", type: "message", message: { role: "user", content: "一个任务" } },
     { id: "a1", type: "message", message: { role: "assistant", content: "任务回答已经完成，并确认当前结果可以正常保存和继续使用，同时保留完整的执行信息供下一轮回顾使用。" } }
   ];
@@ -262,6 +263,34 @@ test("manual session names suppress automatic titles", async () => {
   await wait(50);
   expect(titleCalls).toBe(0);
   expect(sessionNames).toEqual([]);
+  await handlers.session_shutdown({}, ctx);
+});
+
+test("Reader-generated titles remain eligible for recap replacement", async () => {
+  currentSessionName = "Reader 自动标题";
+  entries = [
+    { id: "title-source", type: "custom", customType: "pi-web:session-title-source", data: { version: 1, source: "reader-auto", title: "Reader 自动标题" } },
+    { id: "u1", type: "message", message: { role: "user", content: "一个任务" } },
+    { id: "a1", type: "message", message: { role: "assistant", content: "任务回答已经完成，并确认当前结果可以正常保存和继续使用，同时保留完整的执行信息供下一轮回顾使用。" } },
+  ];
+  const { handlers, commands, ctx } = boot();
+  await handlers.session_start({}, ctx);
+  await commands.recap("", ctx);
+  expect(sessionNames).toEqual(["测试任务流转"]);
+  expect(appendedData.some((entry) => entry.customType === "pi-web:session-title-source" && entry.data.source === "recap-auto" && entry.data.title === "测试任务流转")).toBe(true);
+  await handlers.session_shutdown({}, ctx);
+});
+
+test("legacy title without provenance remains eligible for recap replacement", async () => {
+  currentSessionName = "历史标题";
+  entries = [
+    { id: "u1", type: "message", message: { role: "user", content: "一个任务" } },
+    { id: "a1", type: "message", message: { role: "assistant", content: "任务回答已经完成，并确认当前结果可以正常保存和继续使用，同时保留完整的执行信息供下一轮回顾使用。" } },
+  ];
+  const { handlers, commands, ctx } = boot();
+  await handlers.session_start({}, ctx);
+  await commands.recap("", ctx);
+  expect(sessionNames).toEqual(["测试任务流转"]);
   await handlers.session_shutdown({}, ctx);
 });
 
