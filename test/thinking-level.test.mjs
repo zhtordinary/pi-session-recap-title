@@ -7,7 +7,7 @@ const { default: factory } = await createJiti(import.meta.url, { tsconfigPaths: 
 
 test("configuration exposes the supported thinking and response-speed contract", () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-  assert.equal(pkg.version, "2.0.0");
+  assert.equal(pkg.version, "2.0.1");
   assert.deepEqual(pkg.piWeb.modelSettings.thinking, {
     paths: ["thinkingLevel"],
     fallback: "low",

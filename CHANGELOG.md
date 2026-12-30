@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.1 - 2026-12-30
+
+- 发布维护版本，使用 npm Trusted Publishing 生成 provenance 供应链证明。
+
 ## 2.0.0
 
 - Rebuilt recap generation around one model call and deterministic structural validation.
